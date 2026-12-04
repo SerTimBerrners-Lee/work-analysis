@@ -1,2 +1,2 @@
 @echo off
-node "%~dp0src\cli.ts" %*
+node "%~dp0src\launcher.ts" %*

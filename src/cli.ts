@@ -33,8 +33,9 @@ import { branchPreview, chrome, layout, loadingPane } from "./workspace.ts";
 
 const help = [
   "GitHub Team TUI · Ветки организации",
-  "npm start -- [--setup] [--org организация] [--days 30] [--team SLUG | --members LOGIN,LOGIN] [--report]",
-  "npm start -- --branch проект:ветка [--commit SHA]",
+  "work-analysis [--setup] [--org организация] [--days 30] [--team SLUG | --members LOGIN,LOGIN] [--report]",
+  "work-analysis --branch проект:ветка [--commit SHA]",
+  "work-analysis --version · work-analysis --update",
   "1…3 разделы · Tab следующий раздел · ↑↓ выбор · Enter открыть · Esc назад",
   "s сортировка · / поиск · k коммиты · e источники · a повторить при ошибке",
   "p период 7/30/90 дней · r обновить · c цвет · q выход",

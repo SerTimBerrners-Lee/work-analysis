@@ -1,6 +1,8 @@
 import { emitKeypressEvents } from "node:readline";
 import type { Key } from "node:readline";
 import { collect } from "./branches.ts";
+import { scanAccessId } from "./github.ts";
+import { readScan, saveScan, scanScope } from "./scan-cache.ts";
 import { summarize } from "./domain.ts";
 import type { Branch, Commit, LoadProgress, Options, Report, Snapshot } from "./domain.ts";
 import { comparisonPeriods, memberHistory, memberTopics, memberWork } from "./member.ts";
@@ -12,7 +14,7 @@ import { dimensions, reviewChange } from "./architecture-review.ts";
 import { reviewMember } from "./member-review.ts";
 import { collectAccounts, earliestCommit, rosterLists, rosterModes } from "./roster.ts";
 import type { DirectorySource, Roster, RosterMode } from "./roster.ts";
-import { configuredModel, readSettings, setup, setupModel } from "./settings.ts";
+import { configuredModel, dataDirectory, readSettings, setup, setupModel } from "./settings.ts";
 import { SelectionCancelled } from "./picker.ts";
 import type { ModelConnection } from "./model-api.ts";
 import {
@@ -207,6 +209,8 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
   let stack = [page("root")];
   const order: Record<Tab, Sort> = { Сводка: "Коммиты", Проекты: "Коммиты", Участники: "Коммиты" };
   let report: Report | undefined;
+  let scope: string | undefined;
+  let restored = false;
   let loading: LoadProgress | undefined;
   let historyData: Snapshot | undefined;
   let roster: Roster | undefined;
@@ -354,7 +358,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     const screen = new Surface(width, height);
     const p = current();
     const isList = p.kind === "branches" || (p.kind === "root" && tab === "Сводка");
-    const regions = layout(width, height, isList);
+    const regions = layout(width, height, isList && Boolean(report));
     const { body } = regions;
     capacity = body.h;
     const panel = content(p, Math.max(1, body.w - 2));
@@ -389,6 +393,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
       : p.search
         ? "/ " + p.search
         : modelNotice || undefined;
+    const centralProgress = !report && p.kind !== "help" ? loading : undefined;
     chrome(screen, regions, {
       org: config.org,
       days: config.days,
@@ -396,7 +401,10 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
       title: title(p),
       report,
       tick,
-      progress: p.loading ?? loading ?? (p.kind === "member" ? historyProgress : undefined),
+      restored,
+      progress: centralProgress
+        ? undefined
+        : (p.loading ?? loading ?? (p.kind === "member" ? historyProgress : undefined)),
       error: failure,
       notice:
         notice ||
@@ -408,7 +416,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     });
     screen.put(body.x + 2, body.y - 2, panel.header, "quiet", body.w - 2);
     screen.put(body.x, body.y - 1, "─".repeat(body.w), "border", body.w);
-    if (!report && loading && p.kind !== "help") loadingPane(screen, body, loading, tick);
+    if (centralProgress) loadingPane(screen, body, centralProgress, tick);
     else if (!rows.length)
       screen.put(body.x, body.y, !report && failure ? "r повторить загрузку" : "Нет записей", "quiet", body.w);
     for (const [i, row] of rows.slice(p.top, p.top + capacity).entries()) {
@@ -448,15 +456,44 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     stack = [page("root")];
   }
 
-  async function refresh(days: number): Promise<void> {
+  function remember(kind: "overview" | "history", snapshot: Snapshot): void {
+    if (!scope) {
+      modelNotice = "Сводка не сохранена. Не удалось определить активное подключение GitHub.";
+      return;
+    }
+    try {
+      saveScan(dataDirectory(), scope, kind, snapshot);
+    } catch {
+      modelNotice = "Не удалось сохранить результат сканирования на диск.";
+    }
+  }
+
+  async function refresh(days: number, force = false): Promise<void> {
     if (loading) return;
     failure = undefined;
+    loading = { label: "Открываю сводку", completed: 0, total: null, active: [config.org] };
     try {
-      const snapshot = await collect({ ...config, days }, (progress) => {
-        loading = progress;
-        draw();
-      });
+      const options = { ...config, days };
+      const access = await scanAccessId(session.signal);
       if (stopped) return;
+      const nextScope = access && scanScope(access, options);
+      const cached = !force && nextScope ? readScan(dataDirectory(), nextScope, "overview") : undefined;
+      const snapshot =
+        cached ??
+        (await collect(
+          options,
+          (progress) => {
+            loading = progress;
+            draw();
+          },
+          undefined,
+          session.signal,
+        ));
+      if (stopped) return;
+      const nextReport = summarize(snapshot);
+      scope = nextScope;
+      restored = Boolean(cached);
+      if (!cached) remember("overview", snapshot);
       config.days = days;
       historyRequest?.abort();
       historyRequest = undefined;
@@ -469,7 +506,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
       tenure.clear();
       historyProgress = undefined;
       historyError = undefined;
-      report = summarize(snapshot);
+      report = nextReport;
       reset();
       if (tab === "Участники") loadMembers();
     } catch (error) {
@@ -519,17 +556,21 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     historyRequest = request;
     historyError = undefined;
     try {
-      const snapshot = await collect(
-        config,
-        (value) => {
-          if (request.signal.aborted) return;
-          historyProgress = { ...value, label: "История участников" };
-          if (current().kind === "member") draw();
-        },
-        { from: comparisonPeriods(seed).from, seed, signal: request.signal },
-      );
+      const saved = scope ? readScan(dataDirectory(), scope, "history", seed.end) : undefined;
+      const snapshot =
+        saved ??
+        (await collect(
+          config,
+          (value) => {
+            if (request.signal.aborted) return;
+            historyProgress = { ...value, label: "История участников" };
+            if (current().kind === "member") draw();
+          },
+          { from: comparisonPeriods(seed).from, seed, signal: request.signal },
+        ));
       if (!request.signal.aborted) {
         historyData = snapshot;
+        if (!saved) remember("history", snapshot);
         if (roster && report) lists = rosterLists(report, roster, snapshot, contributors);
       }
     } catch (error) {
@@ -804,7 +845,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     } else if (value === "c") color = !color;
     else if (value === "?") open(page("help"));
     else if (value === "r" && p.kind === "member" && historyError) void loadHistory();
-    else if (value === "r") void refresh(config.days);
+    else if (value === "r") void refresh(config.days, true);
     else if (value === "p") void refresh(config.days === 7 ? 30 : config.days === 30 ? 90 : 7);
     else if (value === "k" && p.kind === "branch") open(page("commits", { branch: p.branch }));
     else if (value === "e" && p.assessment && ["branch", "commit"].includes(p.kind))

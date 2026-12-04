@@ -76,6 +76,7 @@ type Frame = {
   tab: Tab;
   title: string;
   report?: Report;
+  restored?: boolean;
   memberCount?: number | null;
   progress?: LoadProgress;
   error?: string;
@@ -143,12 +144,14 @@ export function chrome(screen: Surface, regions: ReturnType<typeof layout>, fram
   } else if (frame.error) screen.put(1, statusY, "× " + frame.error, "danger", width - 2);
   else if (frame.notice) screen.put(1, statusY, frame.notice, "accent", width - 2);
   else if (frame.report) {
-    const updated = stamp(frame.report.snapshot.end).slice(-5);
+    const updated = stamp(frame.report.snapshot.end);
     screen.put(1, statusY, "● GitHub", "status");
     screen.put(
       11,
       statusY,
-      `${frame.report.projects.length} реп.   ·   ${frame.report.branches.length} веток   ·   обновлено ${updated}` +
+      (frame.restored ? `сохранено ${updated} · r обновить   ·   ` : "") +
+        `${frame.report.projects.length} реп.   ·   ${frame.report.branches.length} веток` +
+        (frame.restored ? "" : `   ·   обновлено ${updated}`) +
         (frame.report.snapshot.warnings.length ? "   ·   ? примечания" : ""),
       "quiet",
     );
@@ -166,9 +169,10 @@ export function chrome(screen: Surface, regions: ReturnType<typeof layout>, fram
 
 export function loadingPane(screen: Surface, body: Rect, value: LoadProgress, tick: number): void {
   const w = Math.min(58, body.w - 2);
-  if (w < 8) return;
+  if (w < 1) return;
   const x = body.x + Math.floor((body.w - w) / 2);
   const y = body.y + Math.max(0, Math.floor((body.h - 3) / 2));
+  if (body.h === 1) return drawMeter(screen, x, y, w, value, tick);
   screen.put(x, y, value.label, "brand", w);
   if (body.h >= 2) drawMeter(screen, x, y + 1, w, value, tick);
   if (body.h >= 3) screen.put(x, y + 2, value.active.join(" · "), "quiet", w);

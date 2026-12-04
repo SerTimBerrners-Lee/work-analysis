@@ -36,6 +36,7 @@ test("Мастер исправляет только ключ, /model меняе
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
   const github = `
+    export const scanAccessId = async () => 'test-access';
     export const github = async (args) => args[0] === 'user' ? 'tester' : 'alpha\\nbeta';
     export const query = async (_, {org}) => ({organization:{login:org,repositories:{totalCount:0,nodes:[]}}});
     export const pages = async () => [];

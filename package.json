@@ -1,6 +1,6 @@
 {
   "name": "github-team-tui",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Personal terminal workspace for reviewing branches and commits across a GitHub organization.",
   "type": "module",
@@ -13,7 +13,7 @@
   },
   "scripts": {
     "start": "node src/launcher.ts",
-    "test": "node --test test/domain.test.ts test/profile.test.ts test/review.test.ts test/settings.test.ts test/terminal.test.ts test/update.test.ts",
+    "test": "node --test test/domain.test.ts test/profile.test.ts test/review.test.ts test/scan.test.ts test/settings.test.ts test/terminal.test.ts test/update.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

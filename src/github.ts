@@ -1,8 +1,24 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
 const execute = promisify(execFile);
+
+export async function scanAccessId(signal: AbortSignal): Promise<string | undefined> {
+  try {
+    // gh resolves the active credential locally, including environment overrides. Never persist or log it.
+    const { stdout } = await execute("gh", ["auth", "token", "--hostname", "github.com"], {
+      windowsHide: true,
+      signal,
+    });
+    const token = stdout.trim();
+
+    return token ? createHash("sha256").update(token).digest("hex") : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export type Page<T> = { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
 export type { LoadProgress } from "./domain.ts";

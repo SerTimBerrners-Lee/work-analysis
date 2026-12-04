@@ -498,8 +498,9 @@ export async function collect(
   options: Options,
   progress: (value: LoadProgress) => void,
   history?: { from: number; seed: Snapshot; signal: AbortSignal },
+  signal: AbortSignal | undefined = history?.signal,
 ): Promise<Snapshot> {
-  const end = Date.now();
+  const end = history?.seed.end ?? Date.now();
   const start = history?.from ?? end - options.days * 86400000;
   progress({ label: "Список проектов", completed: 0, total: null, active: [options.org] });
   const visible = await pages<Project>(async (cursor) => {
@@ -508,7 +509,7 @@ export async function collect(
         pageInfo +
         " nodes{name pushedAt defaultBranchRef{name target{oid ... on Commit{committedDate}}} pullRequests(first:1,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt}}}}}}",
       { org: options.org, cursor },
-      history?.signal,
+      signal,
     );
 
     return data.organization.repositories;
@@ -518,15 +519,18 @@ export async function collect(
     history?.seed.projects.filter((name) => !projects.some((project) => project.name === name)) ?? [];
   let members = history ? history.seed.members : options.members;
   if (options.team && !history) {
-    const data = await github([
-      "--paginate",
-      "--slurp",
-      "orgs/" +
-        encodeURIComponent(options.org) +
-        "/teams/" +
-        encodeURIComponent(options.team) +
-        "/members?per_page=100",
-    ]);
+    const data = await github(
+      [
+        "--paginate",
+        "--slurp",
+        "orgs/" +
+          encodeURIComponent(options.org) +
+          "/teams/" +
+          encodeURIComponent(options.team) +
+          "/members?per_page=100",
+      ],
+      signal,
+    );
     members = (JSON.parse(data) as { login: string }[][]).flat().map((row) => row.login);
   }
   const branches: Branch[] = [];
@@ -540,15 +544,13 @@ export async function collect(
   }
   async function worker(): Promise<void> {
     while (next < projects.length && !failure) {
-      history?.signal.throwIfAborted();
+      signal?.throwIfAborted();
       const project = projects[next++];
       active.add(project.name);
       notify();
       try {
         const seed = history?.seed.branches.filter((branch) => branch.repo === project.name) ?? [];
-        branches.push(
-          ...(await loadProject(options, project, start, end, warnings, seed, Boolean(history), history?.signal)),
-        );
+        branches.push(...(await loadProject(options, project, start, end, warnings, seed, Boolean(history), signal)));
         completed++;
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);

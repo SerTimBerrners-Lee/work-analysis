@@ -4,8 +4,8 @@ export type Commit = {
   oid: string;
   committedDate: string;
   messageHeadline: string;
-  additions: number;
-  deletions: number;
+  additions: number | null;
+  deletions: number | null;
   authors: string[];
   parent: string | null;
 };
@@ -22,11 +22,11 @@ export type Branch = {
   opened: string | null;
   pusher: string | null;
   senders: string[];
-  sentAt: Record<string, string>;
+  sendHistory: Record<string, string[]>;
   commits: Commit[];
   scope: "pr" | "diff" | "period";
   pr: number | null;
-  title: string;
+  title: string | null;
   state: string;
   url: string;
   updatedByEvent: boolean;
@@ -44,6 +44,7 @@ export type Snapshot = {
   branches: Branch[];
   members: string[] | null;
   warnings: string[];
+  skippedProjects?: string[];
 };
 
 export function branchId(branch: Branch): string {
@@ -52,13 +53,6 @@ export function branchId(branch: Branch): string {
 
 export function sameLogin(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
-}
-
-export function participated(branch: Branch, name: string): boolean {
-  return (
-    branch.senders.some((login) => sameLogin(login, name)) ||
-    branch.commits.some((commit) => commit.authors.some((login) => sameLogin(login, name)))
-  );
 }
 
 export type Account = { name: string; count: number; branches: number; updated: string };
@@ -90,12 +84,20 @@ export function summarize(snapshot: Snapshot): Report {
     const project = projects.get(branch.repo)!;
     project.branches++;
     if (branch.updated > project.updated) project.updated = branch.updated;
-    const activity = new Set(branch.senders);
+    const activity = new Map<string, string>();
+    for (const [login, dates] of Object.entries(branch.sendHistory)) {
+      const recent = dates.find((date) => Date.parse(date) >= snapshot.start && Date.parse(date) <= snapshot.end);
+      if (recent) activity.set(login, recent);
+    }
     for (const commit of branch.commits) {
-      for (const name of commit.authors) activity.add(name);
       const time = Date.parse(commit.committedDate);
       const id = branch.repo + "/" + commit.oid;
-      if (time < snapshot.start || time > snapshot.end || seen.has(id)) continue;
+      if (time < snapshot.start || time > snapshot.end) continue;
+      for (const name of commit.authors) {
+        const key = name.toLowerCase();
+        if ((activity.get(key) ?? "") < commit.committedDate) activity.set(key, commit.committedDate);
+      }
+      if (seen.has(id)) continue;
       seen.add(id);
       project.count++;
       for (const name of new Set(commit.authors.map((author) => author.toLowerCase()))) {
@@ -103,18 +105,10 @@ export function summarize(snapshot: Snapshot): Report {
         if (author) author.count++;
       }
     }
-    const counted = new Set<string>();
-    for (const name of activity) {
-      const row = person(name);
-      if (!row || counted.has(row.name)) continue;
-      counted.add(row.name);
+    for (const [login, date] of activity) {
+      const row = person(branch.senders.find((name) => sameLogin(name, login)) ?? login);
+      if (!row) continue;
       row.branches++;
-      const last = branch.commits
-        .filter((commit) => commit.authors.some((login) => sameLogin(login, name)))
-        .map((commit) => commit.committedDate);
-      const sent = branch.sentAt[name.toLowerCase()];
-      if (sent) last.push(sent);
-      const date = last.sort().at(-1) ?? "";
       if (date > row.updated) row.updated = date;
     }
   }
@@ -126,8 +120,8 @@ export type Contribution = {
   name: string;
   commits: number;
   shared: number;
-  added: number;
-  removed: number;
+  added: number | null;
+  removed: number | null;
   latest: string;
   sent: boolean;
 };
@@ -146,8 +140,8 @@ export function contributions(branch: Branch): Contribution[] {
       const row = get(name);
       row.commits++;
       if (commit.authors.length > 1) row.shared++;
-      row.added += commit.additions;
-      row.removed += commit.deletions;
+      row.added = row.added === null || commit.additions === null ? null : row.added + commit.additions;
+      row.removed = row.removed === null || commit.deletions === null ? null : row.removed + commit.deletions;
       if (row.latest < commit.committedDate) row.latest = commit.committedDate;
     }
   }

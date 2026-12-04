@@ -3,12 +3,17 @@ import type { Page } from "./github.ts";
 import type { Branch, Commit, LoadProgress, Options, Person, Snapshot } from "./domain.ts";
 
 const pageInfo = "pageInfo { hasNextPage endCursor }";
-const fields =
-  "oid committedDate messageHeadline additions deletions parents(first:1){nodes{oid}} authors(first:8){" +
+const compactFields =
+  "oid committedDate messageHeadline parents(first:1){nodes{oid}} authors(first:8){" +
   pageInfo +
   " nodes{name user{login}}}";
 
-type RawCommit = Omit<Commit, "authors" | "parent"> & { parents: { nodes: { oid: string }[] }; authors: Page<Person> };
+type RawCommit = Omit<Commit, "authors" | "parent" | "additions" | "deletions"> & {
+  additions?: number;
+  deletions?: number;
+  parents: { nodes: { oid: string }[] };
+  authors: Page<Person>;
+};
 type Ref = { name: string; target: { oid: string; committedDate: string } };
 type Project = {
   name: string;
@@ -19,6 +24,7 @@ type Project = {
 type Pull = {
   number: number;
   title: string;
+  closingIssuesReferences: { nodes: { title: string }[] } | null;
   url: string;
   createdAt: string;
   updatedAt: string;
@@ -32,6 +38,14 @@ type Pull = {
   headRepository: { nameWithOwner: string } | null;
   commits: Page<{ commit: RawCommit }>;
 };
+
+export function taskTitle(pull?: Pick<Pull, "title" | "closingIssuesReferences">): string | null {
+  const issues = pull?.closingIssuesReferences?.nodes;
+  const linkedTitle = issues?.length === 1 ? issues[0].title.trim() : "";
+
+  return linkedTitle || pull?.title.trim() || null;
+}
+
 export type Activity = {
   ref: string;
   timestamp: string;
@@ -46,7 +60,7 @@ export function activityInfo(events: Activity[]): {
   updated: string | null;
   pusher: string | null;
   senders: string[];
-  sentAt: Record<string, string>;
+  sendHistory: Record<string, string[]>;
 } {
   const ordered = [...events].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
   const createdIndex = ordered.findIndex((event) => event.activity_type === "branch_creation");
@@ -54,13 +68,13 @@ export function activityInfo(events: Activity[]): {
   const changes = current.filter((event) => event.activity_type !== "branch_deletion");
   const senders = [...new Set(changes.flatMap((event) => (event.actor ? [event.actor.login] : [])))];
 
-  const sentAt: Record<string, string> = Object.create(null);
-  for (const event of changes) {
-    if (event.actor) sentAt[event.actor.login.toLowerCase()] ??= event.timestamp;
+  const sendHistory: Record<string, string[]> = Object.create(null);
+  for (const event of ordered) {
+    if (!event.actor || event.activity_type === "branch_deletion") continue;
+    (sendHistory[event.actor.login.toLowerCase()] ??= []).push(event.timestamp);
   }
-
   return {
-    sentAt,
+    sendHistory,
     created: createdIndex < 0 ? null : ordered[createdIndex].timestamp,
     updated: changes[0]?.timestamp ?? null,
     pusher: changes[0]?.actor?.login ?? null,
@@ -74,16 +88,24 @@ async function repositoryField<T>(
   field: string,
   vars: Record<string, string | number | null> = {},
   defs = "",
+  signal?: AbortSignal,
 ): Promise<T> {
   const data = await query<{ repository: { value: T } }>(
     "query($org:String!,$repo:String!" + defs + "){repository(owner:$org,name:$repo){value:" + field + "}}",
     { org, repo, ...vars },
+    signal,
   );
 
   return data.repository.value;
 }
 
-async function listPulls(org: string, repo: string, start: number): Promise<Pull[]> {
+async function listPulls(
+  org: string,
+  repo: string,
+  start: number,
+  fields: string,
+  signal?: AbortSignal,
+): Promise<Pull[]> {
   const result: Pull[] = [];
   let cursor: string | null = null;
   do {
@@ -92,13 +114,14 @@ async function listPulls(org: string, repo: string, start: number): Promise<Pull
       repo,
       "pullRequests(first:30,after:$cursor,orderBy:{field:UPDATED_AT,direction:DESC}){" +
         pageInfo +
-        " nodes{number title url createdAt updatedAt closedAt state isDraft headRefName headRefOid baseRefOid isCrossRepository headRepository{nameWithOwner} commits(first:30){" +
+        " nodes{number title closingIssuesReferences(first:2){nodes{title}} url createdAt updatedAt closedAt state isDraft headRefName headRefOid baseRefOid isCrossRepository headRepository{nameWithOwner} commits(first:30){" +
         pageInfo +
         " nodes{commit{" +
         fields +
         "}}}}}",
       { cursor },
       ",$cursor:String",
+      signal,
     );
     for (const pull of batch.nodes) {
       if (Date.parse(pull.updatedAt) < start) return result;
@@ -110,7 +133,7 @@ async function listPulls(org: string, repo: string, start: number): Promise<Pull
   return result;
 }
 
-async function normalize(org: string, repo: string, value: RawCommit): Promise<Commit> {
+async function normalize(org: string, repo: string, value: RawCommit, signal?: AbortSignal): Promise<Commit> {
   const authors = [...value.authors.nodes];
   let page = value.authors;
   while (page.pageInfo.hasNextPage) {
@@ -120,6 +143,7 @@ async function normalize(org: string, repo: string, value: RawCommit): Promise<C
       "object(oid:$oid){... on Commit{authors(first:100,after:$cursor){" + pageInfo + " nodes{name user{login}}}}}",
       { oid: value.oid, cursor: page.pageInfo.endCursor },
       ",$oid:GitObjectID!,$cursor:String",
+      signal,
     );
     page = next.authors;
     authors.push(...page.nodes);
@@ -134,14 +158,20 @@ async function normalize(org: string, repo: string, value: RawCommit): Promise<C
     oid: value.oid,
     committedDate: value.committedDate,
     messageHeadline: value.messageHeadline,
-    additions: value.additions,
-    deletions: value.deletions,
+    additions: value.additions ?? null,
+    deletions: value.deletions ?? null,
     authors: [...names.values()],
     parent: value.parents.nodes[0]?.oid ?? null,
   };
 }
 
-async function pullCommits(org: string, repo: string, pull: Pull): Promise<RawCommit[]> {
+async function pullCommits(
+  org: string,
+  repo: string,
+  pull: Pull,
+  fields: string,
+  signal?: AbortSignal,
+): Promise<RawCommit[]> {
   const result = [...pull.commits.nodes];
   let page = pull.commits;
   while (page.pageInfo.hasNextPage) {
@@ -151,6 +181,7 @@ async function pullCommits(org: string, repo: string, pull: Pull): Promise<RawCo
       "pullRequest(number:$n){commits(first:100,after:$cursor){" + pageInfo + " nodes{commit{" + fields + "}}}}",
       { n: pull.number, cursor: page.pageInfo.endCursor },
       ",$n:Int!,$cursor:String",
+      signal,
     );
     page = data.commits;
     result.push(...page.nodes);
@@ -159,9 +190,17 @@ async function pullCommits(org: string, repo: string, pull: Pull): Promise<RawCo
   return result.map((node) => node.commit);
 }
 
-async function history(org: string, repo: string, oid: string, since: string, until: string): Promise<RawCommit[]> {
+async function history(
+  org: string,
+  repo: string,
+  oid: string,
+  since: string,
+  until: string,
+  fields: string,
+  signal?: AbortSignal,
+): Promise<RawCommit[]> {
   return pages(async (cursor) => {
-    const value = await repositoryField<{ history: Page<RawCommit> }>(
+    const value = await repositoryField<{ history: Page<RawCommit> } | null>(
       org,
       repo,
       "object(oid:$oid){... on Commit{history(first:100,after:$cursor,since:$since,until:$until){" +
@@ -171,10 +210,30 @@ async function history(org: string, repo: string, oid: string, since: string, un
         "}}}}",
       { oid, cursor, since, until },
       ",$oid:GitObjectID!,$cursor:String,$since:GitTimestamp!,$until:GitTimestamp!",
+      signal,
     );
 
+    if (!value) throw new Error("404: GitHub больше не возвращает историю этого коммита.");
     return value.history;
   });
+}
+
+async function recentActivity(root: string, start: number, signal?: AbortSignal): Promise<Activity[]> {
+  const events: Activity[] = [];
+  let path: string | undefined = root + "/activity?per_page=100&direction=desc";
+  while (path) {
+    const response = await github(["--include", path], signal);
+    const separator = /\r?\n\r?\n/.exec(response);
+    if (!separator) throw new Error("GitHub вернул неполный ответ журнала отправок.");
+    const batch = JSON.parse(response.slice(separator.index + separator[0].length)) as Activity[];
+    for (const event of batch) {
+      if (Date.parse(event.timestamp) < start) return events;
+      events.push(event);
+    }
+    const headers = response.slice(0, separator.index);
+    path = /<https:\/\/api\.github\.com\/([^>]+)>;\s*rel="next"/i.exec(headers)?.[1];
+  }
+  return events;
 }
 
 async function loadProject(
@@ -183,19 +242,22 @@ async function loadProject(
   start: number,
   end: number,
   warnings: string[],
+  seed: Branch[],
+  historical: boolean,
+  signal?: AbortSignal,
 ): Promise<Branch[]> {
-  const { org, days } = options;
+  const { org } = options;
   const repo = project.name;
   const key = org + "/" + repo;
   const root = apiRepo(org, repo);
+  const fields = historical ? compactFields : compactFields + " additions deletions";
   const since = new Date(start).toISOString();
   const until = new Date(end).toISOString();
   const baseHead = project.defaultBranchRef?.target.oid;
   const recentPull = Date.parse(project.pullRequests.nodes[0]?.updatedAt ?? "") >= start;
   if (!recentPull && Date.parse(project.pushedAt ?? "") < start) return [];
 
-  const interval = days <= 1 ? "day" : days <= 7 ? "week" : days <= 30 ? "month" : days <= 90 ? "quarter" : "year";
-  const [refs, pulls, activityPages, creations] = await Promise.all([
+  const [refs, pulls, events, creations] = await Promise.all([
     pages<Ref>((cursor) =>
       repositoryField(
         org,
@@ -205,23 +267,27 @@ async function loadProject(
           " nodes{name target{oid ... on Commit{committedDate}}}}",
         { cursor },
         ",$cursor:String",
+        signal,
       ),
     ),
-    recentPull ? listPulls(org, repo, start) : [],
-    restPages<Activity[]>(root + "/activity?per_page=100&time_period=" + interval).catch((err: Error) => {
+    recentPull ? listPulls(org, repo, start, fields, signal) : [],
+    recentActivity(root, start, signal).catch((err: Error) => {
       if (!/403|404|409|forbidden|resource not accessible/i.test(err.message)) throw err;
       warnings.push(repo + ": журнал отправок недоступен.");
       return [];
     }),
-    restPages<Activity[]>(root + "/activity?per_page=100&activity_type=branch_creation&time_period=year").catch(
-      (err: Error) => {
-        if (!/403|404|409|forbidden|resource not accessible/i.test(err.message)) throw err;
-        return [];
-      },
-    ),
+    historical
+      ? []
+      : restPages<Activity[]>(
+          root + "/activity?per_page=100&activity_type=branch_creation&time_period=year",
+          signal,
+        ).catch((err: Error) => {
+          if (!/403|404|409|forbidden|resource not accessible/i.test(err.message)) throw err;
+          return [];
+        }),
   ]);
   const activity = new Map<string, Activity[]>();
-  for (const event of activityPages.flat()) {
+  for (const event of events) {
     if (
       !event.ref.startsWith("refs/heads/") ||
       Date.parse(event.timestamp) > end ||
@@ -262,10 +328,13 @@ async function loadProject(
   }
 
   const cache = new Map<string, Commit>();
+  for (const branch of seed) {
+    for (const commit of branch.commits) cache.set(commit.oid, commit);
+  }
   async function remember(raw: RawCommit[]): Promise<Commit[]> {
     const list: Commit[] = [];
     for (const item of raw) {
-      const commit = cache.get(item.oid) ?? (await normalize(org, repo, item));
+      const commit = cache.get(item.oid) ?? (await normalize(org, repo, item, signal));
       cache.set(commit.oid, commit);
       list.push(commit);
     }
@@ -274,21 +343,43 @@ async function loadProject(
   }
   async function compare(base: string, head: string): Promise<Commit[]> {
     if (base === head) return [];
-    const result = await restPages<{ commits: { sha: string }[] }>(
-      root + "/compare/" + base + "..." + head + "?per_page=100",
+    const saved = seed.find((branch) => branch.scope === "diff" && branch.base === base && branch.head === head);
+    if (saved) return [...saved.commits];
+    const raw = await github(
+      [
+        "--paginate",
+        root + "/compare/" + base + "..." + head + "?per_page=100",
+        "--jq",
+        ".commits[] | [.sha,.commit.committer.date] | @tsv",
+      ],
+      signal,
     );
-    const shas = [...new Set(result.flatMap((page) => page.commits.map((node) => node.sha)))];
+    const shas = [
+      ...new Set(
+        raw
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((line) => line.split("\t"))
+          .filter(([, date]) => !historical || Date.parse(date) >= start)
+          .map(([sha]) => sha),
+      ),
+    ];
     const missing = shas.filter((sha) => !cache.has(sha));
     async function readBatch(batch: string[]): Promise<void> {
       if (batch.some((sha) => !/^[a-f0-9]{40,64}$/.test(sha))) throw new Error("Некорректный номер коммита.");
       const aliases = batch
         .map((sha, j) => "c" + j + ':object(oid:"' + sha + '"){... on Commit{' + fields + "}}")
         .join(" ");
-      const data = await query<{ repository: Record<string, RawCommit> }>(
+      const data = await query<{ repository: Record<string, RawCommit | null> }>(
         "query($org:String!,$repo:String!){repository(owner:$org,name:$repo){" + aliases + "}}",
         { org, repo },
+        signal,
       );
-      await remember(Object.values(data.repository));
+      const nodes = Object.values(data.repository);
+      if (nodes.some((commit) => commit === null))
+        throw new Error("404: GitHub больше не возвращает один из коммитов ветки.");
+      await remember(nodes.filter((commit) => commit !== null));
     }
     for (let i = 0; i < missing.length; i += 120) {
       const window = missing.slice(i, i + 120);
@@ -319,10 +410,10 @@ async function loadProject(
     if (pull && (!ref || pull.headRefOid === head) && name !== project.defaultBranchRef?.name) {
       scope = "pr";
       base = pull.baseRefOid;
-      commits = await remember(await pullCommits(org, repo, pull));
+      commits = await remember(await pullCommits(org, repo, pull, fields, signal));
     } else if (name === project.defaultBranchRef?.name && owner === key) {
       scope = "period";
-      commits = await remember(await history(org, repo, head, since, until));
+      commits = await remember(await history(org, repo, head, since, until, fields, signal));
       base = commits.at(-1)?.parent ?? null;
     } else if (base) {
       try {
@@ -341,10 +432,10 @@ async function loadProject(
           }
         }
       } catch (error) {
-        if (!(error instanceof Error) || !/404|no common ancestor/i.test(error.message)) throw error;
-        warnings.push(repo + "/" + name + ": отдельная история, показаны коммиты за период.");
+        if (!(error instanceof Error) || !/404|no common ancestor|\b50[234]\b/i.test(error.message)) throw error;
+        warnings.push(repo + "/" + name + ": сравнение недоступно, показаны коммиты за период.");
         scope = "period";
-        commits = await remember(await history(org, repo, head, since, until));
+        commits = await remember(await history(org, repo, head, since, until, fields, signal));
         base = commits.at(-1)?.parent ?? null;
       }
     }
@@ -382,11 +473,11 @@ async function loadProject(
       opened: related?.createdAt ?? null,
       scope,
       pr: related?.number ?? null,
-      title: related?.title ?? name,
+      title: taskTitle(related),
       url: related?.url ?? "https://github.com/" + key + "/tree/" + head,
       pusher: facts.pusher,
       senders: facts.senders,
-      sentAt: facts.sentAt,
+      sendHistory: facts.sendHistory,
       updatedByEvent: updated === facts.updated,
       commits,
       state,
@@ -396,22 +487,30 @@ async function loadProject(
   return branches;
 }
 
-export async function collect(options: Options, progress: (value: LoadProgress) => void): Promise<Snapshot> {
+export async function collect(
+  options: Options,
+  progress: (value: LoadProgress) => void,
+  history?: { from: number; seed: Snapshot; signal: AbortSignal },
+): Promise<Snapshot> {
   const end = Date.now();
-  const start = end - options.days * 86400000;
+  const start = history?.from ?? end - options.days * 86400000;
   progress({ label: "Список проектов", completed: 0, total: null, active: [options.org] });
-  const projects = await pages<Project>(async (cursor) => {
+  const visible = await pages<Project>(async (cursor) => {
     const data = await query<{ organization: { repositories: Page<Project> } }>(
       "query($org:String!,$cursor:String){organization(login:$org){repositories(first:100,after:$cursor){" +
         pageInfo +
         " nodes{name pushedAt defaultBranchRef{name target{oid ... on Commit{committedDate}}} pullRequests(first:1,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt}}}}}}",
       { org: options.org, cursor },
+      history?.signal,
     );
 
     return data.organization.repositories;
   });
-  let members = options.members;
-  if (options.team) {
+  const projects = history ? visible.filter((project) => history.seed.projects.includes(project.name)) : visible;
+  const skippedProjects =
+    history?.seed.projects.filter((name) => !projects.some((project) => project.name === name)) ?? [];
+  let members = history ? history.seed.members : options.members;
+  if (options.team && !history) {
     const data = await github([
       "--paginate",
       "--slurp",
@@ -434,14 +533,28 @@ export async function collect(options: Options, progress: (value: LoadProgress) 
   }
   async function worker(): Promise<void> {
     while (next < projects.length && !failure) {
+      history?.signal.throwIfAborted();
       const project = projects[next++];
       active.add(project.name);
       notify();
       try {
-        branches.push(...(await loadProject(options, project, start, end, warnings)));
+        const seed = history?.seed.branches.filter((branch) => branch.repo === project.name) ?? [];
+        branches.push(
+          ...(await loadProject(options, project, start, end, warnings, seed, Boolean(history), history?.signal)),
+        );
         completed++;
       } catch (err) {
-        failure = new Error(project.name + ": " + (err instanceof Error ? err.message : String(err)));
+        const reason = err instanceof Error ? err.message : String(err);
+        if (
+          history &&
+          !history.signal.aborted &&
+          /\b(?:403|404|409|502|503|504)\b/i.test(reason) &&
+          !/rate limit/i.test(reason)
+        ) {
+          skippedProjects.push(project.name);
+          warnings.push(project.name + ": " + reason);
+          completed++;
+        } else failure = new Error(project.name + ": " + reason);
       } finally {
         active.delete(project.name);
         notify();
@@ -450,6 +563,17 @@ export async function collect(options: Options, progress: (value: LoadProgress) 
   }
   await Promise.all(Array.from({ length: Math.min(projects.length, 4) }, worker));
   if (failure) throw failure;
+  if (history && skippedProjects.length && skippedProjects.length === history.seed.projects.length)
+    throw new Error("Не удалось получить историю проектов.");
 
-  return { org: options.org, start, end, projects: projects.map((item) => item.name), members, branches, warnings };
+  return {
+    org: options.org,
+    start,
+    end,
+    projects: projects.map((item) => item.name),
+    members,
+    branches,
+    warnings,
+    skippedProjects,
+  };
 }

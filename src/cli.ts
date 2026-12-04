@@ -2,14 +2,27 @@ import { emitKeypressEvents } from "node:readline";
 import type { Key } from "node:readline";
 import { collect } from "./branches.ts";
 import { summarize } from "./domain.ts";
-import type { Branch, Commit, LoadProgress, Options, Report } from "./domain.ts";
+import type { Branch, Commit, LoadProgress, Options, Report, Snapshot } from "./domain.ts";
+import { comparisonPeriods, memberHistory, memberWork } from "./member.ts";
+import type { MemberHistory, MemberWork } from "./member.ts";
 import { collectMaterial } from "./material.ts";
 import { assess } from "./assessment.ts";
 import type { Assessment } from "./assessment.ts";
 import { reviewChange } from "./architecture-review.ts";
-import { accountList, branchFacts, branchList, commitList, peopleTable, sorts, stamp, tabs } from "./view.ts";
+import {
+  accountList,
+  branchFacts,
+  branchList,
+  commitList,
+  memberPanel,
+  peopleTable,
+  sorts,
+  stamp,
+  tabs,
+  words,
+} from "./view.ts";
 import type { Panel, Row, Sort, Tab } from "./view.ts";
-import { cellWidth, changedLines, clean, Surface, wrapLine } from "./terminal.ts";
+import { changedLines, clean, Surface, wrapLine } from "./terminal.ts";
 import { branchPreview, chrome, layout, loadingPane } from "./workspace.ts";
 
 const help = [
@@ -109,7 +122,7 @@ async function printReport(config: Config): Promise<void> {
   process.stdout.write(lines.map(clean).join("\n") + "\n");
 }
 
-type PageKind = "root" | "branches" | "branch" | "commits" | "commit" | "sources" | "source" | "help";
+type PageKind = "root" | "member" | "branches" | "branch" | "commits" | "commit" | "sources" | "source" | "help";
 
 type Page = {
   kind: PageKind;
@@ -119,6 +132,8 @@ type Page = {
   editing: boolean;
   project?: string;
   person?: string;
+  work?: MemberWork;
+  history?: MemberHistory;
   sentOnly?: boolean;
   branch?: Branch;
   commit?: Commit;
@@ -134,25 +149,6 @@ function page(kind: PageKind, values: Partial<Page> = {}): Page {
   return { kind, index: 0, top: 0, search: "", editing: false, ...values };
 }
 
-function words(lines: string[], width: number): Row[] {
-  return lines.flatMap((line) => {
-    if (cellWidth(line) <= width) return [{ text: line }];
-    const rows: Row[] = [];
-    let text = "";
-    for (const word of line.split(/\s+/)) {
-      if (text && cellWidth(text + " " + word) > width) {
-        rows.push({ text });
-        text = "";
-      }
-      const parts = wrapLine(word, width);
-      if (parts.length > 1) rows.push(...parts.slice(0, -1).map((part) => ({ text: part })));
-      text = text ? text + " " + word : parts.at(-1)!;
-    }
-    rows.push({ text });
-    return rows;
-  });
-}
-
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -165,6 +161,10 @@ async function interactive(config: Config): Promise<void> {
   const order: Record<Tab, Sort> = { Сводка: "Коммиты", Проекты: "Коммиты", Участники: "Коммиты" };
   let report: Report | undefined;
   let loading: LoadProgress | undefined;
+  let historyData: Snapshot | undefined;
+  let historyProgress: LoadProgress | undefined;
+  let historyError: string | undefined;
+  let historyRequest: AbortController | undefined;
   let failure: string | undefined;
   let color = process.env.NO_COLOR === undefined && process.env.TERM !== "dumb";
   let tick = 0;
@@ -177,6 +177,7 @@ async function interactive(config: Config): Promise<void> {
 
   function title(p: Page): string {
     if (p.kind === "root") return tab === "Сводка" ? "Последние ветки" : tab;
+    if (p.kind === "member") return "Участник / " + p.person;
     if (p.kind === "branches") return (p.project ?? p.person) + (p.sentOnly ? " / Отправленные ветки" : " / Ветки");
     if (p.kind === "branch") return "Ветка / " + p.branch!.name;
     if (p.kind === "commits") return (p.person ?? p.branch!.name) + " / Коммиты";
@@ -203,6 +204,17 @@ async function interactive(config: Config): Promise<void> {
         ),
       };
     if (!report) return empty;
+    if (p.kind === "member") {
+      if (historyData) p.history ??= memberHistory(historyData, p.person!, report.snapshot);
+      return memberPanel(
+        p.work!,
+        report.snapshot,
+        width,
+        p.history,
+        historyError,
+        Boolean(report.snapshot.warnings.length || historyData?.warnings.length),
+      );
+    }
     if (p.kind === "root")
       return tab === "Сводка" ? branchList(report, width) : accountList(report, tab, order[tab], width);
     if (p.kind === "branches") return branchList(report, width, p.project, p.person, p.sentOnly);
@@ -265,14 +277,17 @@ async function interactive(config: Config): Promise<void> {
     p.index = Math.min(Math.max(0, rows.length - 1), Math.max(0, p.index));
     p.top = Math.max(0, Math.min(p.index, Math.max(p.top, p.index - capacity + 1)));
     const detail = p.kind === "commit" || p.kind === "branch";
-    const hints = detail
-      ? (p.kind === "branch" ? "k коммиты  " : "") + "a оценка ИИ  e источники  Esc назад  ↑↓ листать"
-      : p.kind === "root" || p.kind === "branches" || p.kind === "commits"
-        ? "Enter открыть  " +
-          (p.kind === "root" && tab !== "Сводка" ? "s сортировка  " : "") +
-          (p.kind === "branches" && p.person ? "f отправленные  " : "") +
-          "/ поиск  Esc назад  r обновить  ? помощь  q выход"
-        : "↑↓ листать  Enter открыть  Esc назад";
+    const hints =
+      p.kind === "member"
+        ? "Enter ветки  Esc назад  ↑↓ листать" + (historyError ? "  r повторить" : "")
+        : detail
+          ? (p.kind === "branch" ? "k коммиты  " : "") + "a оценка ИИ  e источники  Esc назад  ↑↓ листать"
+          : p.kind === "root" || p.kind === "branches" || p.kind === "commits"
+            ? "Enter открыть  " +
+              (p.kind === "root" && tab !== "Сводка" ? "s сортировка  " : "") +
+              (p.kind === "branches" && p.person ? "f отправленные  " : "") +
+              "/ поиск  Esc назад  r обновить  ? помощь  q выход"
+            : "↑↓ листать  Enter открыть  Esc назад";
     const notice = p.editing || p.search ? "/ " + p.search + (p.editing ? "▏" : "") : undefined;
     chrome(screen, regions, {
       org: config.org,
@@ -281,7 +296,7 @@ async function interactive(config: Config): Promise<void> {
       title: title(p),
       report,
       tick,
-      progress: p.loading ?? loading,
+      progress: p.loading ?? loading ?? (p.kind === "member" ? historyProgress : undefined),
       error: failure,
       notice,
       hints,
@@ -293,16 +308,30 @@ async function interactive(config: Config): Promise<void> {
       screen.put(body.x, body.y, !report && failure ? "r повторить загрузку" : "Нет записей", "quiet", body.w);
     for (const [i, row] of rows.slice(p.top, p.top + capacity).entries()) {
       const selected = i + p.top === p.index;
-      const heading = ["Что изменилось", "Сложность", "Решение", "Качество", "Полнота", "Вклад участников"].includes(
-        row.text,
-      );
+      const heading = [
+        "Что изменилось",
+        "Сложность",
+        "Решение",
+        "Качество",
+        "Полнота",
+        "Вклад участников",
+        "Чем занимался",
+        "Сравнение периодов",
+        "По месяцам",
+      ].includes(row.text);
       const tone = selected ? "selected" : heading ? "accent" : "text";
       if (selected) screen.put(body.x, body.y + i, " ".repeat(body.w), tone);
       screen.put(body.x, body.y + i, selected ? "›" : " ", tone);
       screen.put(body.x + 2, body.y + i, row.text, tone, body.w - 2);
     }
-    if (regions.preview && rows[p.index]?.branch && report)
-      branchPreview(screen, regions.preview, rows[p.index].branch!, report.snapshot.end);
+    const selectedRow = rows[p.index];
+    const branch = selectedRow?.branch;
+    if (regions.preview && branch && report) {
+      branchPreview(screen, regions.preview, branch, report.snapshot.end);
+    } else if (branch?.title && !selectedRow.text.includes(clean(branch.title))) {
+      const { x, y, w, h } = regions.main;
+      screen.put(x + 2, y + h - 1, " Задача · " + branch.title + " ", "quiet", w - 4);
+    }
     const lines = screen.lines(color);
     output.write(changedLines(previous, lines, previousWidth !== width || previous.length !== height));
     previous = lines;
@@ -324,6 +353,11 @@ async function interactive(config: Config): Promise<void> {
       });
       if (stopped) return;
       config.days = days;
+      historyRequest?.abort();
+      historyRequest = undefined;
+      historyData = undefined;
+      historyProgress = undefined;
+      historyError = undefined;
       report = summarize(snapshot);
       reset();
     } catch (error) {
@@ -331,6 +365,34 @@ async function interactive(config: Config): Promise<void> {
     } finally {
       loading = undefined;
       draw();
+    }
+  }
+
+  async function loadHistory(): Promise<void> {
+    if (!report || historyRequest || historyData) return;
+    const seed = report.snapshot;
+    const request = new AbortController();
+    historyRequest = request;
+    historyError = undefined;
+    try {
+      const snapshot = await collect(
+        config,
+        (value) => {
+          if (request.signal.aborted) return;
+          historyProgress = { ...value, label: "История участников" };
+          if (current().kind === "member") draw();
+        },
+        { from: comparisonPeriods(seed).from, seed, signal: request.signal },
+      );
+      if (!request.signal.aborted) historyData = snapshot;
+    } catch (error) {
+      if (!request.signal.aborted) historyError = message(error);
+    } finally {
+      if (historyRequest === request) {
+        historyRequest = undefined;
+        historyProgress = undefined;
+        draw();
+      }
     }
   }
 
@@ -367,8 +429,14 @@ async function interactive(config: Config): Promise<void> {
     const p = current();
     const row = rows[p.index];
     if (!row) return;
-    if (row.account)
-      return open(page("branches", tab === "Проекты" ? { project: row.account.name } : { person: row.account.name }));
+    if (row.account) {
+      if (tab === "Проекты") return open(page("branches", { project: row.account.name }));
+      const name = row.account.name;
+      open(page("member", { person: name, work: memberWork(report!.branches, name, report!.snapshot) }));
+      void loadHistory();
+      return;
+    }
+    if (p.kind === "member") return open(page("branches", { person: p.person }));
     if (row.branch) return open(page("branch", { branch: row.branch }));
     if (row.commit) return open(page("commit", { branch: p.branch, commit: row.commit }));
     if (p.kind === "branch") return open(page("commits", { branch: p.branch, person: row.person }));
@@ -421,6 +489,7 @@ async function interactive(config: Config): Promise<void> {
       p.index = 0;
     } else if (value === "c") color = !color;
     else if (value === "?") open(page("help"));
+    else if (value === "r" && p.kind === "member" && historyError) void loadHistory();
     else if (value === "r") void refresh(config.days);
     else if (value === "p") void refresh(config.days === 7 ? 30 : config.days === 30 ? 90 : 7);
     else if (value === "k" && p.kind === "branch") open(page("commits", { branch: p.branch }));
@@ -440,7 +509,7 @@ async function interactive(config: Config): Promise<void> {
   output.on("resize", draw);
   output.write("\x1b[?1049h\x1b[?25l");
   const timer = setInterval(() => {
-    if (loading || current().loading) {
+    if (loading || current().loading || (current().kind === "member" && historyProgress)) {
       tick++;
       draw();
     }
@@ -450,6 +519,7 @@ async function interactive(config: Config): Promise<void> {
     await done;
   } finally {
     stopped = true;
+    historyRequest?.abort();
     clearInterval(timer);
     reset();
     input.off("keypress", keypress);

@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 
 const execute = promisify(execFile);
 
 export type Page<T> = { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
 export type { LoadProgress } from "./domain.ts";
 
-export async function github(args: string[], signal?: AbortSignal): Promise<string> {
+export async function github(args: string[], signal?: AbortSignal, attempt = 0): Promise<string> {
   try {
     const result = await execute("gh", ["api", "--hostname", "github.com", ...args], {
       maxBuffer: 64 * 1024 * 1024,
@@ -17,17 +18,29 @@ export async function github(args: string[], signal?: AbortSignal): Promise<stri
     return result.stdout;
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    signal?.throwIfAborted();
+    if (
+      attempt < 2 &&
+      /\b50[234]\b|connection reset|unexpected EOF|TLS handshake timeout/i.test(failure.stderr ?? "")
+    ) {
+      await delay(800 * (attempt + 1), undefined, { signal });
+      return github(args, signal, attempt + 1);
+    }
     if (failure.code === "ENOENT") throw new Error("Установите GitHub CLI и выполните gh auth login.");
     throw new Error(failure.stderr?.trim() || "Не удалось получить ответ GitHub.");
   }
 }
 
-export async function query<T>(document: string, variables: Record<string, string | number | null>): Promise<T> {
+export async function query<T>(
+  document: string,
+  variables: Record<string, string | number | null>,
+  signal?: AbortSignal,
+): Promise<T> {
   const args = ["graphql", "-f", "query=" + document];
   for (const [key, value] of Object.entries(variables)) {
     if (value !== null) args.push(typeof value === "number" ? "-F" : "-f", key + "=" + value);
   }
-  const result = JSON.parse(await github(args)) as { data: T; errors?: { message: string }[] };
+  const result = JSON.parse(await github(args, signal)) as { data: T; errors?: { message: string }[] };
   if (result.errors?.length) throw new Error(result.errors.map((error) => error.message).join(", "));
 
   return result.data;

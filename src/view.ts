@@ -1,5 +1,7 @@
 import type { Account, Branch, Commit, Report } from "./domain.ts";
-import { contributions, participated, sameLogin } from "./domain.ts";
+import { contributions } from "./domain.ts";
+import { comparisonPeriods, memberWork, totals } from "./member.ts";
+import type { MemberHistory, MemberWork } from "./member.ts";
 import { cellWidth, clean, wrapLine } from "./terminal.ts";
 
 export const tabs = ["Сводка", "Проекты", "Участники"] as const;
@@ -47,6 +49,25 @@ export type Row = {
 
 export type Panel = { header: string; rows: Row[] };
 
+export function words(lines: string[], width: number): Row[] {
+  return lines.flatMap((line) => {
+    if (cellWidth(line) <= width) return [{ text: line }];
+    const rows: Row[] = [];
+    let text = "";
+    for (const word of line.split(/\s+/)) {
+      if (text && cellWidth(text + " " + word) > width) {
+        rows.push({ text });
+        text = "";
+      }
+      const parts = wrapLine(word, width);
+      if (parts.length > 1) rows.push(...parts.slice(0, -1).map((part) => ({ text: part })));
+      text = text ? text + " " + word : parts.at(-1)!;
+    }
+    rows.push({ text });
+    return rows;
+  });
+}
+
 type Column = { title: string; size: number; priority: number; grow?: boolean; right?: boolean };
 
 export function table(width: number, columns: Column[]): (values: string[]) => string {
@@ -85,26 +106,30 @@ export function table(width: number, columns: Column[]): (values: string[]) => s
 export function branchList(report: Report, width: number, project?: string, person?: string, sentOnly = false): Panel {
   const context = project ? "Отправил" : "Проект";
   const cols = [
-    { title: "Ветка", size: 16, priority: 0, grow: true },
-    { title: context, size: 13, priority: 2, grow: true },
-    { title: "Коммиты", size: 7, priority: 1, right: true },
-    { title: "Обновлена ↓", size: 16, priority: 3 },
-    { title: "Создана", size: 16, priority: 5 },
-    { title: "В работе", size: 10, priority: 4 },
+    { title: "Ветка", size: 12, priority: 0, grow: true },
+    { title: "Задача", size: width < 40 ? 12 : 19, priority: 1, grow: true },
+    { title: context, size: 14, priority: 3 },
+    { title: "Коммиты", size: 7, priority: 2, right: true },
+    { title: "Обновлена ↓", size: 16, priority: 4 },
+    { title: "Создана", size: 16, priority: 6 },
+    { title: "В работе", size: 10, priority: 5 },
   ];
   const format = table(width, cols);
+  const personal = person
+    ? new Set(
+        memberWork(report.branches, person, report.snapshot)
+          .topics.filter((topic) => !sentOnly || topic.pushed)
+          .map((topic) => topic.branch),
+      )
+    : null;
   const rows = report.branches
-    .filter(
-      (branch) =>
-        (!project || branch.repo === project) &&
-        (!person ||
-          (sentOnly ? branch.senders.some((login) => sameLogin(login, person)) : participated(branch, person))),
-    )
+    .filter((branch) => (!project || branch.repo === project) && (!personal || personal.has(branch)))
     .map((branch) => ({
       branch,
       search: [branch.name, branch.repo, branch.owner, branch.pusher, branch.title].join(" "),
       text: format([
         branch.name,
+        branch.title ?? "нет названия",
         project ? (branch.pusher ?? "неизвестно") : branch.repo,
         String(branch.commits.length),
         stamp(branch.updated),
@@ -180,8 +205,8 @@ export function peopleTable(branch: Branch, width: number): Panel {
         person.name,
         String(person.commits),
         String(person.shared),
-        String(person.added),
-        String(person.removed),
+        String(person.added ?? "·"),
+        String(person.removed ?? "·"),
         person.sent ? "да" : "нет данных",
       ]),
       person: person.name,
@@ -189,9 +214,122 @@ export function peopleTable(branch: Branch, width: number): Panel {
   };
 }
 
+export function memberPanel(
+  work: MemberWork,
+  period: { start: number; end: number },
+  width: number,
+  history?: MemberHistory,
+  error?: string,
+  warnings = false,
+): Panel {
+  const rows: Row[] = [];
+  function lines(...values: string[]): void {
+    rows.push(...words(values, width));
+  }
+  const { previous } = comparisonPeriods(period);
+  const range = (p: { start: number; end: number }): string => stamp(p.start) + " → " + stamp(p.end);
+  lines("Чем занимался");
+  if (!work.topics.length) lines("За этот период в доступных ветках нет коммитов и отправок участника.");
+  else {
+    if (work.commits)
+      lines(
+        "В " + work.projects[0] + " учтено " + work.leadingCommits + " из " + work.commits + " коммитов участника.",
+      );
+    else
+      lines(
+        "Отправлял изменения в " +
+          work.projects.slice(0, 3).join(", ") +
+          (work.projects.length > 3 ? " и ещё " + (work.projects.length - 3) : "") +
+          ".",
+      );
+    const ordered = [...work.topics].sort(
+      (a, b) =>
+        Number(a.branch.state === "Основная") - Number(b.branch.state === "Основная") ||
+        b.count - a.count ||
+        b.latest.localeCompare(a.latest),
+    );
+    for (const { branch, count, headline } of ordered.slice(0, 3)) {
+      const subject = branch.title ?? (headline ? "Коммит «" + headline + "»" : branch.name);
+      lines("• " + subject + " · " + branch.repo + (count ? " · коммитов " + count : " · отправлял изменения"));
+    }
+    if (work.shared) lines("Совместных коммитов: " + work.shared + ".");
+  }
+  lines("", "Сравнение периодов", "Сейчас   " + range(period), "Раньше   " + range(previous));
+  const statsWidth = Math.min(width, 53);
+  const fmt = table(statsWidth, [
+    { title: "", size: 8, priority: 0, grow: true },
+    { title: "", size: 6, priority: 1, right: true },
+    { title: "", size: 6, priority: 2, right: true },
+    { title: "", size: 7, priority: 3, right: true },
+  ]);
+  rows.push({ text: fmt(["", "Сейчас", "Раньше", "Разница"]) });
+  const now = history?.comparableNow ?? totals(work);
+  for (const [label, key] of [
+    ["Коммиты", "commits"],
+    ["Ветки", "branches"],
+    ["Проекты", "projects"],
+  ] as const) {
+    const before = history?.previous[key];
+    const delta = before === undefined ? null : now[key] - before;
+    rows.push({
+      text: fmt([
+        label,
+        String(now[key]),
+        before === undefined ? "·" : String(before),
+        delta === null ? "·" : (delta > 0 ? "+" : "") + delta,
+      ]),
+    });
+  }
+  if (history) {
+    if (history.skippedProjects.length)
+      lines("Из обоих периодов исключены проекты без истории: " + history.skippedProjects.join(", ") + ".");
+    const added = work.projects.filter(
+      (project) => !history.skippedProjects.includes(project) && !history.previousProjects.includes(project),
+    );
+    if (added.length)
+      lines(
+        "В этом периоде появились проекты: " +
+          added.slice(0, 3).join(", ") +
+          (added.length > 3 ? " и ещё " + (added.length - 3) : "") +
+          ".",
+      );
+    else if (
+      !history.skippedProjects.length &&
+      history.previous.commits &&
+      work.commits &&
+      history.previousProjects[0] !== work.projects[0]
+    ) {
+      lines(
+        "В прошлом периоде больше всего коммитов было в " +
+          history.previousProjects[0] +
+          ", в этом в " +
+          work.projects[0] +
+          ".",
+      );
+    }
+    lines("", "По месяцам");
+    const monthly = table(statsWidth, [
+      { title: "", size: 12, priority: 0, grow: true },
+      { title: "", size: 7, priority: 1, right: true },
+      { title: "", size: 5, priority: 2, right: true },
+      { title: "", size: 7, priority: 3, right: true },
+    ]);
+    rows.push({ text: monthly(["Месяц", "Коммиты", "Ветки", "Проекты"]) });
+    for (const month of history.months) {
+      const { commits, branches, projects } = month.totals;
+      rows.push({ text: monthly([month.label, String(commits), String(branches), String(projects)]) });
+    }
+  } else lines(error ? "История недоступна. " + error + " · r повторить" : "Загружается история предыдущих периодов…");
+  if (warnings) lines("Часть истории может быть неполной.");
+  lines("", "› Открыть ветки (" + work.topics.length + ")");
+
+  return { header: "Обзор участника", rows };
+}
+
 export function branchFacts(branch: Branch, end: number): string[] {
   return [
     branch.repo + " / " + branch.name,
+    "Задача · " + (branch.title ?? "нет названия"),
     branch.state +
       (branch.pr ? " · PR #" + branch.pr : "") +
       (branch.owner !== branch.url.split("/").slice(3, 5).join("/") ? " · " + branch.owner : ""),

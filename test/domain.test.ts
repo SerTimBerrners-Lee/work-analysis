@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { activityInfo } from "../src/branches.ts";
+import { activityInfo, taskTitle } from "../src/branches.ts";
 import type { Activity } from "../src/branches.ts";
 import { branchId, contributions, summarize } from "../src/domain.ts";
 import type { Branch, Commit, Snapshot } from "../src/domain.ts";
-import { accountList, branchList, commitList, elapsed, peopleTable, sorted, tabs } from "../src/view.ts";
+import { accountList, branchFacts, branchList, commitList, elapsed, peopleTable, sorted, tabs } from "../src/view.ts";
 import { cellWidth } from "../src/terminal.ts";
+import { comparisonPeriods, memberHistory, memberWork, totals } from "../src/member.ts";
+import { memberPanel } from "../src/view.ts";
 
 const early = "2026-11-02T10:00:00Z";
 const late = "2026-11-03T11:00:00Z";
@@ -31,7 +33,7 @@ const first: Branch = {
   opened: null,
   pusher: "Sam",
   senders: ["Sam"],
-  sentAt: { sam: late },
+  sendHistory: { sam: [late] },
   commits: [c2, c1],
   scope: "diff",
   pr: null,
@@ -47,7 +49,7 @@ const snap: Snapshot = {
   end: Date.parse("2026-11-04"),
   members: null,
   projects: ["client", "server", "empty"],
-  branches: [other, first, { ...first, name: "main", commits: [c1], pusher: null, senders: [], sentAt: {} }],
+  branches: [other, first, { ...first, name: "main", commits: [c1], pusher: null, senders: [], sendHistory: {} }],
   warnings: [],
 };
 
@@ -89,6 +91,41 @@ test("Коммиты в одном проекте не дублируются м
   assert.equal(elapsed({ ...first, ended: late }, snap.end), "25 ч");
 });
 
+test("Название берётся из единственной связанной задачи или запроса на слияние", () => {
+  const pull = { title: "Заголовок запроса", closingIssuesReferences: { nodes: [{ title: "Название задачи" }] } };
+  assert.equal(taskTitle(pull), "Название задачи");
+  assert.equal(taskTitle({ ...pull, closingIssuesReferences: { nodes: [] } }), pull.title);
+  assert.equal(
+    taskTitle({ ...pull, closingIssuesReferences: { nodes: [{ title: "Первая" }, { title: "Вторая" }] } }),
+    pull.title,
+  );
+  assert.equal(taskTitle(), null);
+});
+
+test("Сводка, проект и участник показывают ветку и задачу, полное название доступно в карточке и поиске", () => {
+  const title = "Вернуть выбор склада после обновления заказа";
+  const branch = { ...first, title };
+  const report = summarize({ ...snap, branches: [branch, { ...other, title: null }] });
+
+  for (const width of [30, 42, 74, 106]) {
+    for (const panel of [
+      branchList(report, width),
+      branchList(report, width, "client"),
+      branchList(report, width, undefined, "Alice"),
+    ]) {
+      const row = panel.rows.find((item) => item.branch === branch)!;
+      assert.match(panel.header, /Ветка\s+Задача/);
+      assert.ok(row.text.includes(branch.name));
+      assert.ok(row.text.includes("Вернуть"));
+      assert.ok(row.search?.includes(title));
+      assert.ok(cellWidth(row.text) <= width);
+    }
+  }
+
+  assert.ok(branchFacts(branch, snap.end).includes("Задача · " + title));
+  assert.match(branchList(report, 106, "server").rows[0].text, /нет названия/);
+});
+
 test("Явный состав включает людей с нулём, поиск и компактная таблица сохраняют имя ветки", () => {
   const report = summarize({ ...snap, members: ["sam", "New"] });
   assert.deepEqual(
@@ -121,4 +158,54 @@ test("Повторное создание имени отделяет прежн
   assert.equal(result.pusher, "Sam");
   assert.deepEqual(result.senders, ["Sam", "Alice"]);
   assert.equal(activityInfo([event("push", early, "Sam")]).created, null);
+});
+
+test("Обзор различает авторство и отправки и учитывает только деятельность человека в интервале", () => {
+  const recent = memberWork(snap.branches, "ALICE", snap);
+  assert.deepEqual(totals(recent), { commits: 2, branches: 3, projects: 2 });
+  assert.equal(recent.shared, 2);
+  assert.deepEqual(totals(memberWork(snap.branches, "Sam", snap)), { commits: 0, branches: 2, projects: 2 });
+  const stale = { ...first, commits: [{ ...c1, committedDate: "2026-09-10" }], senders: [], sendHistory: {} };
+  assert.equal(memberWork([stale], "Alice", snap).topics.length, 0);
+  assert.equal(summarize({ ...snap, branches: [stale] }).people.length, 0);
+  assert.equal(branchList(summarize({ ...snap, branches: [stale] }), 100, undefined, "Alice").rows.length, 0);
+});
+
+test("Предыдущий период и три завершённых месяца учитывают старые ветки, границы и каждый факт отправки", () => {
+  const end = new Date(2026, 0, 7, 12).getTime();
+  const period = { start: end - 7 * 86400000, end };
+  const { previous, months, from } = comparisonPeriods(period);
+  assert.equal(previous.end + 1, period.start);
+  assert.equal(previous.start, period.start - 7 * 86400000);
+  assert.deepEqual(
+    months.map((m) => new Date(m.start).getMonth()),
+    [11, 10, 9],
+  );
+  assert.equal(from, months[2].start);
+  const prevDate = new Date(previous.end).toISOString();
+  const nowDate = new Date(period.start).toISOString();
+  const older = {
+    ...first,
+    created: null,
+    commits: [{ ...c1, committedDate: prevDate }],
+    sendHistory: { sam: [nowDate, prevDate] },
+  };
+  const historic = { ...snap, branches: [older, { ...older, name: "copy", sendHistory: {} }] };
+  assert.equal(memberHistory(historic, "Alice", { ...period, branches: historic.branches }).previous.commits, 1);
+  assert.equal(memberWork(historic.branches, "Alice", period).commits, 0);
+  const history = memberHistory(historic, "sam", { ...period, branches: historic.branches });
+  assert.deepEqual(history.previous, { commits: 0, projects: 1, branches: 1 });
+  assert.equal(history.months[0].totals.branches, 1);
+  assert.equal(history.months[1].totals.branches, 0);
+  const work = memberWork(historic.branches, "sam", period);
+  assert.equal(work.topics.length, 1);
+  assert.ok(memberPanel(work, period, 42, history).rows.some((row) => row.text === "По месяцам"));
+  const offline = memberPanel(work, period, 42, undefined, "Нет связи");
+  assert.ok(offline.rows.some((row) => row.text.includes("История недоступна")));
+  assert.ok(offline.rows.some((row) => row.text.includes("Открыть ветки (1)")));
+  const withMissing = memberHistory({ ...historic, skippedProjects: ["server"] }, "Sam", {
+    ...period,
+    branches: [...historic.branches, { ...older, repo: "server" }],
+  });
+  assert.deepEqual(withMissing.comparableNow, { commits: 0, branches: 1, projects: 1 });
 });

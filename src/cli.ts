@@ -1,15 +1,20 @@
 import { emitKeypressEvents } from "node:readline";
 import type { Key } from "node:readline";
 import { collect } from "./branches.ts";
+import { scanAccessId } from "./github.ts";
+import { readScan, saveScan, scanScope } from "./scan-cache.ts";
 import { summarize } from "./domain.ts";
 import type { Branch, Commit, LoadProgress, Options, Report, Snapshot } from "./domain.ts";
-import { comparisonPeriods, memberHistory, memberWork } from "./member.ts";
+import { comparisonPeriods, memberHistory, memberTopics, memberWork } from "./member.ts";
 import type { MemberHistory, MemberWork } from "./member.ts";
 import { collectMaterial } from "./material.ts";
 import { assess } from "./assessment.ts";
 import type { Assessment } from "./assessment.ts";
 import { dimensions, reviewChange } from "./architecture-review.ts";
-import { configuredModel, readSettings, setup, setupModel } from "./settings.ts";
+import { reviewMember } from "./member-review.ts";
+import { collectAccounts, earliestCommit, rosterLists, rosterModes } from "./roster.ts";
+import type { DirectorySource, Roster, RosterMode } from "./roster.ts";
+import { configuredModel, dataDirectory, readSettings, setup, setupModel } from "./settings.ts";
 import { SelectionCancelled } from "./picker.ts";
 import type { ModelConnection } from "./model-api.ts";
 import {
@@ -30,11 +35,13 @@ import { branchPreview, chrome, layout, loadingPane } from "./workspace.ts";
 
 const help = [
   "GitHub Team TUI · Ветки организации",
-  "npm start -- [--setup] [--org организация] [--days 30] [--team SLUG | --members LOGIN,LOGIN] [--report]",
-  "npm start -- --branch проект:ветка [--commit SHA]",
+  "work-analysis [--setup] [--org организация] [--days 30] [--team SLUG | --members LOGIN,LOGIN] [--report]",
+  "work-analysis --branch проект:ветка [--commit SHA]",
+  "work-analysis --version · work-analysis --update",
   "1…3 разделы · Tab следующий раздел · ↑↓ выбор · Enter открыть · Esc назад",
   "s сортировка · / поиск · k коммиты · e источники · a повторить при ошибке",
   "p период 7/30/90 дней · r обновить · c цвет · q выход",
+  "h актуальные участники, архив и непроверенный доступ · b все ветки из профиля",
   "/model или m выбрать модель · /settings открыть настройки",
 ].join("\n");
 
@@ -142,6 +149,9 @@ async function printReport(config: Config): Promise<void> {
         lines.push("", list.header, ...list.rows.map((r) => r.text));
     }
   } else {
+    const roster = await collectAccounts(snapshot.org, snapshot.projects, "collaborators");
+    report.people = rosterLists(report, roster)["Актуальные"];
+    if (roster.unverified.length) lines.push("Доступ не проверен для проектов: " + roster.unverified.join(", "));
     for (const tab of tabs) {
       const list = tab === "Сводка" ? branchList(report, 116) : accountList(report, tab, "Коммиты", 116);
       lines.push("", tab, list.header, ...list.rows.map((row) => row.text));
@@ -162,7 +172,11 @@ type Page = {
   project?: string;
   person?: string;
   work?: MemberWork;
+  personalReport?: Report;
   history?: MemberHistory;
+  profileHistory?: Snapshot;
+  tenureProject?: string;
+  firstCommit?: number;
   sentOnly?: boolean;
   branch?: Branch;
   commit?: Commit;
@@ -195,8 +209,16 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
   let stack = [page("root")];
   const order: Record<Tab, Sort> = { Сводка: "Коммиты", Проекты: "Коммиты", Участники: "Коммиты" };
   let report: Report | undefined;
+  let scope: string | undefined;
+  let restored = false;
   let loading: LoadProgress | undefined;
   let historyData: Snapshot | undefined;
+  let roster: Roster | undefined;
+  let contributors: Roster | undefined;
+  let lists: ReturnType<typeof rosterLists> | undefined;
+  let rosterMode: RosterMode = "Актуальные";
+  const directoryRequests = new Map<DirectorySource, AbortController>();
+  const tenure = new Map<string, Promise<number | undefined>>();
   let historyProgress: LoadProgress | undefined;
   let historyError: string | undefined;
   let historyRequest: AbortController | undefined;
@@ -218,7 +240,8 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
   const current = (): Page => stack[stack.length - 1];
 
   function title(p: Page): string {
-    if (p.kind === "root") return tab === "Сводка" ? "Последние ветки" : tab;
+    if (p.kind === "root")
+      return tab === "Сводка" ? "Последние ветки" : tab === "Участники" ? "Участники / " + rosterMode : tab;
     if (p.kind === "member") return "Участник / " + p.person;
     if (p.kind === "branches") return (p.project ?? p.person) + (p.sentOnly ? " / Отправленные ветки" : " / Ветки");
     if (p.kind === "branch") return "Ветка / " + p.branch!.name;
@@ -255,11 +278,35 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
         p.history,
         historyError,
         Boolean(report.snapshot.warnings.length || historyData?.warnings.length),
+        { analysis: p.model, failure: p.failure, firstCommit: p.firstCommit },
       );
+    }
+    if (p.kind === "root" && tab === "Участники") {
+      if (!lists) return { header: "Проверяю текущий доступ к проектам…", rows: [] };
+      const panel = accountList({ ...report, people: lists[rosterMode] }, tab, order[tab], width);
+      if (!panel.rows.length)
+        panel.rows.push(
+          ...words(
+            [
+              rosterMode === "Актуальные"
+                ? "Нет подтверждённых участников. Клавиша h переключает списки."
+                : historyRequest || directoryRequests.has("contributors")
+                  ? "Загружается история участников…"
+                  : "Список пуст.",
+            ],
+            width,
+          ),
+        );
+      if (
+        rosterMode !== "Актуальные" &&
+        (contributors?.unverified.length || historyError || historyData?.warnings.length)
+      )
+        panel.rows.push(...words(["История авторов получена не полностью. Клавиша r обновляет список."], width));
+      return panel;
     }
     if (p.kind === "root")
       return tab === "Сводка" ? branchList(report, width) : accountList(report, tab, order[tab], width);
-    if (p.kind === "branches") return branchList(report, width, p.project, p.person, p.sentOnly);
+    if (p.kind === "branches") return branchList(p.personalReport ?? report, width, p.project, p.person, p.sentOnly);
     if (p.kind === "commits") return commitList(p.branch!, width, p.person);
     if (p.kind === "sources")
       return {
@@ -311,7 +358,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     const screen = new Surface(width, height);
     const p = current();
     const isList = p.kind === "branches" || (p.kind === "root" && tab === "Сводка");
-    const regions = layout(width, height, isList);
+    const regions = layout(width, height, isList && Boolean(report));
     const { body } = regions;
     capacity = body.h;
     const panel = content(p, Math.max(1, body.w - 2));
@@ -323,13 +370,20 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     const detail = p.kind === "commit" || p.kind === "branch";
     const hints =
       p.kind === "member"
-        ? "Enter ветки  Esc назад  ↑↓ листать" + (historyError ? "  r повторить" : "")
+        ? "Enter открыть  b все ветки  Esc назад  ↑↓ листать" +
+          (p.failure ? "  a повторить" : "") +
+          (historyError ? "  r история" : "")
         : detail
           ? (p.kind === "branch" ? "k коммиты  " : "") +
             (p.failure ? "a повторить  " : "") +
             "e источники  Esc назад  ↑↓ листать"
           : p.kind === "root" || p.kind === "branches" || p.kind === "commits"
             ? "Enter открыть  " +
+              (p.kind === "root" && tab === "Участники"
+                ? rosterMode === "Актуальные"
+                  ? "h архив  "
+                  : "h сменить список  "
+                : "") +
               (p.kind === "root" && tab !== "Сводка" ? "s сортировка  " : "") +
               (p.kind === "branches" && p.person ? "f отправленные  " : "") +
               "/ поиск  m модель  Esc назад  r обновить  ? помощь  q выход"
@@ -339,6 +393,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
       : p.search
         ? "/ " + p.search
         : modelNotice || undefined;
+    const centralProgress = !report && p.kind !== "help" ? loading : undefined;
     chrome(screen, regions, {
       org: config.org,
       days: config.days,
@@ -346,14 +401,22 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
       title: title(p),
       report,
       tick,
-      progress: p.loading ?? loading ?? (p.kind === "member" ? historyProgress : undefined),
+      restored,
+      progress: centralProgress
+        ? undefined
+        : (p.loading ?? loading ?? (p.kind === "member" ? historyProgress : undefined)),
       error: failure,
-      notice,
+      notice:
+        notice ||
+        (p.kind === "root" && tab === "Участники" && roster?.unverified.length
+          ? "Доступ не проверен в проектах: " + roster.unverified.length
+          : undefined),
+      memberCount: lists?.["Актуальные"].length ?? null,
       hints,
     });
     screen.put(body.x + 2, body.y - 2, panel.header, "quiet", body.w - 2);
     screen.put(body.x, body.y - 1, "─".repeat(body.w), "border", body.w);
-    if (!report && loading && p.kind !== "help") loadingPane(screen, body, loading, tick);
+    if (centralProgress) loadingPane(screen, body, centralProgress, tick);
     else if (!rows.length)
       screen.put(body.x, body.y, !report && failure ? "r повторить загрузку" : "Нет записей", "quiet", body.w);
     for (const [i, row] of rows.slice(p.top, p.top + capacity).entries()) {
@@ -363,7 +426,9 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
         "Объём изменений",
         "Полнота",
         "Вклад участников",
-        "Чем занимался",
+        "О пользователе",
+        "Последние задачи",
+        "Основания грейда",
         "Сравнение периодов",
         "По месяцам",
       ].includes(row.text);
@@ -391,27 +456,95 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     stack = [page("root")];
   }
 
-  async function refresh(days: number): Promise<void> {
+  function remember(kind: "overview" | "history", snapshot: Snapshot): void {
+    if (!scope) {
+      modelNotice = "Сводка не сохранена. Не удалось определить активное подключение GitHub.";
+      return;
+    }
+    try {
+      saveScan(dataDirectory(), scope, kind, snapshot);
+    } catch {
+      modelNotice = "Не удалось сохранить результат сканирования на диск.";
+    }
+  }
+
+  async function refresh(days: number, force = false): Promise<void> {
     if (loading) return;
     failure = undefined;
+    loading = { label: "Открываю сводку", completed: 0, total: null, active: [config.org] };
     try {
-      const snapshot = await collect({ ...config, days }, (progress) => {
-        loading = progress;
-        draw();
-      });
+      const options = { ...config, days };
+      const access = await scanAccessId(session.signal);
       if (stopped) return;
+      const nextScope = access && scanScope(access, options);
+      const cached = !force && nextScope ? readScan(dataDirectory(), nextScope, "overview") : undefined;
+      const snapshot =
+        cached ??
+        (await collect(
+          options,
+          (progress) => {
+            loading = progress;
+            draw();
+          },
+          undefined,
+          session.signal,
+        ));
+      if (stopped) return;
+      const nextReport = summarize(snapshot);
+      scope = nextScope;
+      restored = Boolean(cached);
+      if (!cached) remember("overview", snapshot);
       config.days = days;
       historyRequest?.abort();
       historyRequest = undefined;
       historyData = undefined;
+      for (const request of directoryRequests.values()) request.abort();
+      directoryRequests.clear();
+      roster = undefined;
+      contributors = undefined;
+      lists = undefined;
+      tenure.clear();
       historyProgress = undefined;
       historyError = undefined;
-      report = summarize(snapshot);
+      report = nextReport;
       reset();
+      if (tab === "Участники") loadMembers();
     } catch (error) {
       failure = message(error);
     } finally {
       loading = undefined;
+      draw();
+    }
+  }
+
+  function loadMembers(): void {
+    void loadDirectory("collaborators");
+    if (rosterMode !== "Актуальные") {
+      void loadDirectory("contributors");
+      void loadHistory();
+    }
+  }
+
+  async function loadDirectory(source: DirectorySource): Promise<void> {
+    if (!report || (source === "collaborators" ? roster : contributors) || directoryRequests.has(source)) return;
+    const seed = report;
+    const request = new AbortController();
+    directoryRequests.set(source, request);
+    try {
+      const result = await collectAccounts(seed.snapshot.org, seed.snapshot.projects, source, request.signal);
+      if (report !== seed || request.signal.aborted) return;
+      if (source === "collaborators") {
+        roster = result;
+      } else contributors = result;
+      if (roster) {
+        lists = rosterLists(seed, roster, historyData, contributors);
+        if (!roster.unverified.length && !lists["Доступ не проверен"].length && rosterMode === "Доступ не проверен")
+          rosterMode = "Архив";
+      }
+    } catch (error) {
+      if (!request.signal.aborted) failure = message(error);
+    } finally {
+      if (directoryRequests.get(source) === request) directoryRequests.delete(source);
       draw();
     }
   }
@@ -423,24 +556,85 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     historyRequest = request;
     historyError = undefined;
     try {
-      const snapshot = await collect(
-        config,
-        (value) => {
-          if (request.signal.aborted) return;
-          historyProgress = { ...value, label: "История участников" };
-          if (current().kind === "member") draw();
-        },
-        { from: comparisonPeriods(seed).from, seed, signal: request.signal },
-      );
-      if (!request.signal.aborted) historyData = snapshot;
+      const saved = scope ? readScan(dataDirectory(), scope, "history", seed.end) : undefined;
+      const snapshot =
+        saved ??
+        (await collect(
+          config,
+          (value) => {
+            if (request.signal.aborted) return;
+            historyProgress = { ...value, label: "История участников" };
+            if (current().kind === "member") draw();
+          },
+          { from: comparisonPeriods(seed).from, seed, signal: request.signal },
+        ));
+      if (!request.signal.aborted) {
+        historyData = snapshot;
+        if (!saved) remember("history", snapshot);
+        if (roster && report) lists = rosterLists(report, roster, snapshot, contributors);
+      }
     } catch (error) {
       if (!request.signal.aborted) historyError = message(error);
     } finally {
       if (historyRequest === request) {
         historyRequest = undefined;
         historyProgress = undefined;
+        for (const p of stack) if (p.kind === "member") void memberProfile(p);
         draw();
       }
+    }
+  }
+
+  async function memberProfile(p: Page): Promise<void> {
+    if (!report || !stack.includes(p) || stopped) return;
+    if (historyData) p.history ??= memberHistory(historyData, p.person!, report.snapshot);
+    const repo = p.work!.projects[0] ?? p.history?.known.projects[0];
+    if (repo && p.tenureProject !== repo) {
+      p.tenureProject = repo;
+      const id = JSON.stringify([report.snapshot.org, repo, p.person!.toLowerCase()]);
+      const lookup =
+        tenure.get(id) ??
+        earliestCommit(
+          report.snapshot.org,
+          repo,
+          p.person!,
+          AbortSignal.any([session.signal, AbortSignal.timeout(12000)]),
+        ).catch(() => undefined);
+      tenure.set(id, lookup);
+      void lookup.then((time) => {
+        if (time !== undefined && time <= report!.snapshot.end) p.firstCommit = time;
+        draw();
+      });
+    }
+    if ((!historyData && !historyError) || p.loading || (p.model && p.profileHistory === historyData)) return;
+    const connection = config.connection!;
+    const compared = historyData;
+    p.controller = new AbortController();
+    p.failure = undefined;
+    p.loading = { label: "Оцениваю личные правки", completed: 0, total: null, active: [p.person!] };
+    draw();
+    const result = reviewMember(
+      report.snapshot,
+      p.person!,
+      p.work!,
+      p.history,
+      connection,
+      AbortSignal.any([p.controller.signal, session.signal]),
+    );
+    runningReviews.add(result);
+    try {
+      const lines = await result;
+      if (config.connection === connection && compared === historyData) {
+        p.model = lines;
+        p.profileHistory = compared;
+      }
+    } catch (error) {
+      if (!p.controller.signal.aborted && connection === config.connection) p.failure = message(error);
+    } finally {
+      runningReviews.delete(result);
+      p.loading = undefined;
+      if (stack.includes(p) && (compared !== historyData || connection !== config.connection)) void memberProfile(p);
+      draw();
     }
   }
 
@@ -487,6 +681,16 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     if (p.kind === "branch" || p.kind === "commit") void review(p);
   }
 
+  function openMemberBranches(p: Page): void {
+    const branches = memberTopics(p.work!, p.history?.known).map((t) => t.branch);
+    const personalReport = report && {
+      ...report,
+      branches,
+      snapshot: { ...report.snapshot, start: historyData?.start ?? report.snapshot.start, branches },
+    };
+    open(page("branches", { person: p.person, personalReport }));
+  }
+
   function enter(): void {
     const p = current();
     const row = rows[p.index];
@@ -496,9 +700,10 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
       const name = row.account.name;
       open(page("member", { person: name, work: memberWork(report!.branches, name, report!.snapshot) }));
       void loadHistory();
+      void memberProfile(current());
       return;
     }
-    if (p.kind === "member") return open(page("branches", { person: p.person }));
+    if (p.kind === "member" && !row.branch) return openMemberBranches(p);
     if (row.branch) return open(page("branch", { branch: row.branch }));
     if (row.commit) return open(page("commit", { branch: p.branch, commit: row.commit }));
     if (p.kind === "branch") return open(page("commits", { branch: p.branch, person: row.person }));
@@ -510,6 +715,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
 
   function reviewCurrent(): void {
     const p = current();
+    if (p.kind === "member" && !p.failure) void memberProfile(p);
     if ((p.kind === "branch" || p.kind === "commit") && !p.failure) void review(p);
   }
 
@@ -608,6 +814,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
       const i = key.name === "tab" ? (tabs.indexOf(tab) + (key.shift ? 2 : 1)) % 3 : Number(value) - 1;
       tab = tabs[i];
       reset();
+      if (tab === "Участники") loadMembers();
     } else if (key.name === "return") enter();
     else if (key.name === "up") p.index--;
     else if (key.name === "down") p.index++;
@@ -622,13 +829,23 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
     } else if (value === "f" && p.kind === "branches" && p.person) {
       p.sentOnly = !p.sentOnly;
       p.index = 0;
-    } else if (value === "s" && p.kind === "root" && tab !== "Сводка") {
+    } else if (value === "h" && p.kind === "root" && tab === "Участники") {
+      const modes =
+        roster?.unverified.length || lists?.["Доступ не проверен"].length ? rosterModes : rosterModes.slice(0, 2);
+      rosterMode = modes[(modes.indexOf(rosterMode) + 1) % modes.length];
+      p.index = 0;
+      p.top = 0;
+      p.search = "";
+      loadMembers();
+    } else if (value === "b" && p.kind === "member") openMemberBranches(p);
+    else if (value === "a" && p.kind === "member" && p.failure) void memberProfile(p);
+    else if (value === "s" && p.kind === "root" && tab !== "Сводка") {
       order[tab] = sorts[(sorts.indexOf(order[tab]) + 1) % sorts.length];
       p.index = 0;
     } else if (value === "c") color = !color;
     else if (value === "?") open(page("help"));
     else if (value === "r" && p.kind === "member" && historyError) void loadHistory();
-    else if (value === "r") void refresh(config.days);
+    else if (value === "r") void refresh(config.days, true);
     else if (value === "p") void refresh(config.days === 7 ? 30 : config.days === 30 ? 90 : 7);
     else if (value === "k" && p.kind === "branch") open(page("commits", { branch: p.branch }));
     else if (value === "e" && p.assessment && ["branch", "commit"].includes(p.kind))
@@ -658,6 +875,7 @@ async function interactive(config: Config, editSettings: EditSettings): Promise<
   } finally {
     stopped = true;
     session.abort();
+    for (const request of directoryRequests.values()) request.abort();
     historyRequest?.abort();
     clearInterval(timer);
     reset();

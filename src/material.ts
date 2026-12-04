@@ -28,6 +28,7 @@ export type Material = {
   repo: string;
   limitation?: string;
   unknownLineCounts?: boolean;
+  mergeCommit?: boolean;
   meta: Metadata;
   files: ChangedFile[];
   notes: Note[];
@@ -49,6 +50,7 @@ async function commitMaterial(root: string, branch: Branch, commit: Commit, sign
   return {
     repo: branch.repo,
     ref: commit.oid.slice(0, 8),
+    mergeCommit: first.parents.length > 1,
     limitation:
       files.length >= 3000 ? "GitHub показывает до 3000 файлов одного коммита. Разбор может быть неполным." : undefined,
     files,

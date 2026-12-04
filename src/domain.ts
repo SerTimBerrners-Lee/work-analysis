@@ -23,6 +23,7 @@ export type Branch = {
   pusher: string | null;
   senders: string[];
   sendHistory: Record<string, string[]>;
+  pushHistory: Record<string, string[]>;
   commits: Commit[];
   scope: "pr" | "diff" | "period";
   pr: number | null;

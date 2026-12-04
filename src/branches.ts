@@ -61,6 +61,7 @@ export function activityInfo(events: Activity[]): {
   pusher: string | null;
   senders: string[];
   sendHistory: Record<string, string[]>;
+  pushHistory: Record<string, string[]>;
 } {
   const ordered = [...events].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
   const createdIndex = ordered.findIndex((event) => event.activity_type === "branch_creation");
@@ -69,12 +70,17 @@ export function activityInfo(events: Activity[]): {
   const senders = [...new Set(changes.flatMap((event) => (event.actor ? [event.actor.login] : [])))];
 
   const sendHistory: Record<string, string[]> = Object.create(null);
+  const pushHistory: Record<string, string[]> = Object.create(null);
   for (const event of ordered) {
     if (!event.actor || event.activity_type === "branch_deletion") continue;
-    (sendHistory[event.actor.login.toLowerCase()] ??= []).push(event.timestamp);
+    const login = event.actor.login.toLowerCase();
+    (sendHistory[login] ??= []).push(event.timestamp);
+    if (event.activity_type === "push" || event.activity_type === "force_push")
+      (pushHistory[login] ??= []).push(event.timestamp);
   }
   return {
     sendHistory,
+    pushHistory,
     created: createdIndex < 0 ? null : ordered[createdIndex].timestamp,
     updated: changes[0]?.timestamp ?? null,
     pusher: changes[0]?.actor?.login ?? null,
@@ -478,6 +484,7 @@ async function loadProject(
       pusher: facts.pusher,
       senders: facts.senders,
       sendHistory: facts.sendHistory,
+      pushHistory: facts.pushHistory,
       updatedByEvent: updated === facts.updated,
       commits,
       state,
@@ -491,8 +498,9 @@ export async function collect(
   options: Options,
   progress: (value: LoadProgress) => void,
   history?: { from: number; seed: Snapshot; signal: AbortSignal },
+  signal: AbortSignal | undefined = history?.signal,
 ): Promise<Snapshot> {
-  const end = Date.now();
+  const end = history?.seed.end ?? Date.now();
   const start = history?.from ?? end - options.days * 86400000;
   progress({ label: "Список проектов", completed: 0, total: null, active: [options.org] });
   const visible = await pages<Project>(async (cursor) => {
@@ -501,7 +509,7 @@ export async function collect(
         pageInfo +
         " nodes{name pushedAt defaultBranchRef{name target{oid ... on Commit{committedDate}}} pullRequests(first:1,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{updatedAt}}}}}}",
       { org: options.org, cursor },
-      history?.signal,
+      signal,
     );
 
     return data.organization.repositories;
@@ -511,15 +519,18 @@ export async function collect(
     history?.seed.projects.filter((name) => !projects.some((project) => project.name === name)) ?? [];
   let members = history ? history.seed.members : options.members;
   if (options.team && !history) {
-    const data = await github([
-      "--paginate",
-      "--slurp",
-      "orgs/" +
-        encodeURIComponent(options.org) +
-        "/teams/" +
-        encodeURIComponent(options.team) +
-        "/members?per_page=100",
-    ]);
+    const data = await github(
+      [
+        "--paginate",
+        "--slurp",
+        "orgs/" +
+          encodeURIComponent(options.org) +
+          "/teams/" +
+          encodeURIComponent(options.team) +
+          "/members?per_page=100",
+      ],
+      signal,
+    );
     members = (JSON.parse(data) as { login: string }[][]).flat().map((row) => row.login);
   }
   const branches: Branch[] = [];
@@ -533,15 +544,13 @@ export async function collect(
   }
   async function worker(): Promise<void> {
     while (next < projects.length && !failure) {
-      history?.signal.throwIfAborted();
+      signal?.throwIfAborted();
       const project = projects[next++];
       active.add(project.name);
       notify();
       try {
         const seed = history?.seed.branches.filter((branch) => branch.repo === project.name) ?? [];
-        branches.push(
-          ...(await loadProject(options, project, start, end, warnings, seed, Boolean(history), history?.signal)),
-        );
+        branches.push(...(await loadProject(options, project, start, end, warnings, seed, Boolean(history), signal)));
         completed++;
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);

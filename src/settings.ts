@@ -146,7 +146,7 @@ function environmentKey(previous: Settings | undefined, url: string): string | u
 export async function configuredModel(previous: Settings | undefined, interactive = false): Promise<ModelConnection> {
   const address = process.env.TEAM_REVIEW_API_URL || previous?.url;
   const model = process.env.TEAM_REVIEW_MODEL || previous?.model;
-  if (!address || !model) throw new Error("Подключите модель при запуске приложения или через npm start -- --setup.");
+  if (!address || !model) throw new Error("Подключите модель при запуске приложения или через параметр --setup.");
   const url = completionUrl(address);
   let key = environmentKey(previous, url) || (await savedKey(previous, url));
   if (!key && previous?.url === url && previous.needsKey) {

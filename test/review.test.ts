@@ -234,6 +234,25 @@ test("Адрес модели сохраняет введённый путь и 
   assert.throws(() => completionUrl("http://remote.test"));
 });
 
+test("Мастер подсказывает маршрут codex-lb при 405 и запрашивает ключ при 401", async (t) => {
+  const requests: (string | undefined)[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(req.url === "/lb/v1/chat/completions" ? 401 : 405).end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const probe = (path: string): Promise<void> => checkModel({ url: origin + path, model: "fixture" });
+
+  await assert.rejects(probe("/lb/backend-api/codex/"), {
+    message: "HTTP 405. Указан базовый адрес Codex CLI. Для codex-lb введите " + origin + "/lb/v1/chat/completions",
+  });
+  await assert.rejects(probe("/other"), /405.*не принимает POST/);
+  await assert.rejects(probe("/lb/v1/chat/completions"), /401.*ключ API/);
+  assert.deepEqual(requests, ["/lb/backend-api/codex/", "/other", "/lb/v1/chat/completions"]);
+});
+
 test("Проверка подключения принимает совместимый ответ сервиса без режима JSON", async (t) => {
   const modes: boolean[] = [];
   const server = createServer(async (req, res): Promise<void> => {

@@ -54,6 +54,18 @@ export async function complete(
   let response = await send(true);
   if ([400, 422].includes(response.status) && /response_format|json_object|json mode/i.test(await response.text()))
     response = await send(false);
+  if (response.status === 405) {
+    const url = new URL(connection.url);
+    const codexBase = /\/backend-api\/codex\/?$/;
+    if (codexBase.test(url.pathname)) {
+      const chatUrl = url.origin + url.pathname.replace(codexBase, "/v1/chat/completions");
+      throw new Error("HTTP 405. Указан базовый адрес Codex CLI. Для codex-lb введите " + chatUrl);
+    }
+
+    throw new Error("HTTP 405. Этот адрес не принимает POST. Укажите полный адрес для запросов Chat Completions.");
+  }
+  if (response.status === 401 && !connection.key)
+    throw new Error("HTTP 401. Сервис требует ключ API. Введите его в мастере подключения.");
   if (!response.ok)
     throw new Error(
       "Сервис модели вернул HTTP " +

@@ -1,141 +1,209 @@
-import { duration, median } from "./metrics.ts";
-import type { Report, Stats } from "./metrics.ts";
-import type { Task } from "./tasks.ts";
+import type { Account, Branch, Commit, Report } from "./domain.ts";
+import { contributions, participated, sameLogin } from "./domain.ts";
+import { cellWidth, clean, wrapLine } from "./terminal.ts";
 
-export type Tab = "Сводка" | "Проекты" | "Участники" | "Очередь PR" | "Задачи";
-export const tabs: Tab[] = ["Сводка", "Проекты", "Участники", "Очередь PR", "Задачи"];
+export const tabs = ["Сводка", "Проекты", "Участники"] as const;
 
-export type Selection = { type: "Проекты" | "Участники"; name: string };
-export type Row = { text: string; key?: Selection; url?: string; title?: string; task?: string; info?: Task };
+export type Tab = (typeof tabs)[number];
+
+export const sorts = ["Коммиты", "Обновление", "Имя"] as const;
+
+export type Sort = (typeof sorts)[number];
+
+export function sorted(accounts: Account[], sort: Sort): Account[] {
+  return [...accounts].sort(
+    (a, b) =>
+      (sort === "Коммиты" ? b.count - a.count : sort === "Обновление" ? b.updated.localeCompare(a.updated) : 0) ||
+      a.name.localeCompare(b.name, "ru"),
+  );
+}
+
+const formatter = new Intl.DateTimeFormat("ru-RU", {
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+export function stamp(value: number | string | null): string {
+  return value !== null && value !== "" ? formatter.format(new Date(value)).replace(",", "") : "нет данных";
+}
+
+export function elapsed(branch: Branch, end: number): string {
+  if (!branch.created) return "нет данных";
+  const hours = Math.max(0, ((branch.ended ? Date.parse(branch.ended) : end) - Date.parse(branch.created)) / 3600000);
+  return hours < 1 ? "<1 ч" : hours < 48 ? Math.floor(hours) + " ч" : Math.floor(hours / 24) + " д";
+}
+
+export type Row = {
+  text: string;
+  account?: Account;
+  branch?: Branch;
+  commit?: Commit;
+  person?: string;
+  search?: string;
+};
+
 export type Panel = { header: string; rows: Row[] };
 
-export function clean(text: string): string {
-  // Remote titles are plain text. Strip terminal controls and bidi overrides.
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, " ");
+type Column = { title: string; size: number; priority: number; grow?: boolean; right?: boolean };
+
+export function table(width: number, columns: Column[]): (values: string[]) => string {
+  const visible = new Set(columns.map((_, i) => i));
+  const size = (): number => [...visible].reduce((n, i) => n + columns[i].size + 2, -2);
+  for (const i of [...visible].sort((a, b) => columns[b].priority - columns[a].priority)) {
+    if (size() <= width || visible.size === 1) break;
+    visible.delete(i);
+  }
+  const flex = [...visible].filter((i) => columns[i].grow);
+  const extra = Math.max(0, width - size());
+  const sizes = new Map(
+    [...visible].map((i) => [
+      i,
+      Math.min(
+        width,
+        columns[i].size +
+          (flex.includes(i) ? Math.floor(extra / flex.length) + Number(flex.indexOf(i) < extra % flex.length) : 0),
+      ),
+    ]),
+  );
+
+  return (values) =>
+    [...visible]
+      .map((i) => {
+        const value = clean(values[i] ?? "");
+        const max = sizes.get(i)!;
+        const clipped = cellWidth(value) > max ? (max > 1 ? wrapLine(value, max - 1)[0] : "") + "…" : value;
+        const pad = " ".repeat(Math.max(0, max - cellWidth(clipped)));
+        return columns[i].right ? pad + clipped : clipped + pad;
+      })
+      .join("  ")
+      .trimEnd();
 }
 
-export function shorten(text: string, width: number): string {
-  const chars = Array.from(clean(text));
-  if (width <= 0) return "";
-  if (chars.length > width) return chars.slice(0, width - 1).join("") + "…";
-
-  return chars.join("");
-}
-
-export function stamp(time: number): string {
-  return new Date(time).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric",
-    hour: "2-digit", minute: "2-digit" });
-}
-
-function overview(report: Report): Panel {
-  const { snapshot, total, queue } = report;
-  const active = new Set(report.events.map(row => row.repo)).size;
-  const rows: Row[] = [
-    { text: `Задачи с PR: ${report.tasks.length}. Вкладка 5 открывает разбор сложности, связей и решений.` },
-    { text: `Репозитории     ${snapshot.repos.length} видно   ·   ${active} с событиями за период` },
-    { text: `Запросы на слияние (PR)     ${total.opened} открыто за период   ·   ${total.merged} слито` },
-    { text: `Ревью           ${total.reviews} отправлено   ·   ${duration(median(total.mergeHours))} медиана от открытия PR до слияния` },
-    { text: `Основные ветки  ${total.commits} коммитов   ·   ${report.unlinkedCommits} без привязки к логину` },
-    { text: `Задачи GitHub   ${total.newIssues} создано   ·   ${total.closedIssues} закрыто   ·   ${total.openIssues} открыто сейчас` },
-    { text: "" },
-    { text: `Очередь сейчас   ${total.open} открытых PR   ·   ${total.drafts} черновиков   ·   ${total.waiting} без первого ревью` },
+export function branchList(report: Report, width: number, project?: string, person?: string, sentOnly = false): Panel {
+  const context = project ? "Отправил" : "Проект";
+  const cols = [
+    { title: "Ветка", size: 16, priority: 0, grow: true },
+    { title: context, size: 13, priority: 2, grow: true },
+    { title: "Коммиты", size: 7, priority: 1, right: true },
+    { title: "Обновлена ↓", size: 16, priority: 3 },
+    { title: "Создана", size: 16, priority: 5 },
+    { title: "В работе", size: 10, priority: 4 },
   ];
-  for (const row of queue.filter(item => item.status === "Без ревью").slice(0, 3)) {
-    const age = Math.max(0, snapshot.end - Date.parse(row.pull.createdAt)) / 3_600_000;
-    rows.push({ text: `  ${duration(age)} с открытия   ${row.repo}#${row.pull.number}   ${row.pull.title}`,
-      title: row.pull.title, url: row.pull.url });
-  }
+  const format = table(width, cols);
+  const rows = report.branches
+    .filter(
+      (branch) =>
+        (!project || branch.repo === project) &&
+        (!person ||
+          (sentOnly ? branch.senders.some((login) => sameLogin(login, person)) : participated(branch, person))),
+    )
+    .map((branch) => ({
+      branch,
+      search: [branch.name, branch.repo, branch.owner, branch.pusher, branch.title].join(" "),
+      text: format([
+        branch.name,
+        project ? (branch.pusher ?? "неизвестно") : branch.repo,
+        String(branch.commits.length),
+        stamp(branch.updated),
+        stamp(branch.created),
+        elapsed(branch, report.snapshot.end),
+      ]),
+    }));
 
-  rows.push({ text: "" }, { text: "Слияния по неделям периода" });
-  const week = 7 * 86_400_000;
-  const buckets = Array.from({ length: Math.ceil((snapshot.end - snapshot.start) / week) }, () => 0);
-  for (const event of report.events) {
-    if (event.kind === "Слит PR") buckets[Math.min(buckets.length - 1, Math.floor((event.when - snapshot.start) / week))]++;
-  }
-  const max = Math.max(1, ...buckets);
-  for (const [index, count] of buckets.entries()) {
-    const from = snapshot.start + index * week;
-    const to = Math.min(snapshot.end, from + week);
-    rows.push({ text: `  ${stamp(from).slice(0, 5)} → ${stamp(to).slice(0, 5)}   ${String(count).padStart(4)}  ${"▇".repeat(Math.round(count / max * 20))}` });
-  }
-
-  return { header: "Организация", rows };
+  return { header: format(cols.map((col) => col.title)), rows };
 }
 
-function table(tab: "Проекты" | "Участники", report: Report, width: number): Panel {
-  const projects = tab === "Проекты";
-  const source = projects ? report.projects : report.people;
-  const columns: [string, keyof Omit<Stats, "mergeHours">][] = [["PR+", "opened"], ["Слито", "merged"]];
-  if (width >= 42) columns.push(["Ревью", "reviews"], ["Коммиты", "commits"]);
-  if (width >= 60) columns.push(["Откр.PR", "open"], ["Без рев.", "waiting"]);
-  if (width > 95 && projects) columns.push(["Issues*", "openIssues"]);
-  const nameWidth = Math.max(12, Math.min(42, width - columns.reduce((n, [label]) => n + label.length + 2, 0) - 5));
-  const rows = [...source.keys()].sort((a, b) => a.localeCompare(b)).map(name => {
-    const stats = source.get(name)!;
-    const cells = columns.map(([label, key]) => String(stats[key]).padStart(label.length));
+export function accountList(report: Report, tab: Tab, sort: Sort, width: number): Panel {
+  const cols = [
+    { title: tab === "Проекты" ? "Проект" : "Участник", size: 14, priority: 0, grow: true },
+    { title: "Коммиты", size: 9, priority: 1, right: true },
+    { title: "Ветки", size: 6, priority: 3, right: true },
+    { title: "Обновление", size: 16, priority: 2 },
+  ];
+  cols[sort === "Имя" ? 0 : sort === "Коммиты" ? 1 : 3].title += sort === "Имя" ? " ↑" : " ↓";
+  const format = table(width, cols);
 
-    return { text: shorten(name, nameWidth).padEnd(nameWidth) + "  " + cells.join("  "),
-      key: { type: tab, name } };
-  });
-
-  return { header: (projects ? "Репозиторий" : "Логин").padEnd(nameWidth) + "  " + columns.map(([label]) => label).join("  "), rows };
+  return {
+    header: format(cols.map((col) => col.title)),
+    rows: sorted(tab === "Участники" ? report.people : report.projects, sort).map((account) => ({
+      text: format([account.name, String(account.count), String(account.branches), stamp(account.updated)]),
+      account,
+      search: account.name,
+    })),
+  };
 }
 
-function details(report: Report, selection: Selection): Panel {
-  const project = selection.type === "Проекты";
-  const name = selection.name;
-  const repo = project ? report.snapshot.repos.find(value => value.info.name === name) : null;
-  const stats = (project ? report.projects : report.people).get(name)!;
-  const rows: Row[] = [];
-  function match(repoName: string, who: string | null): boolean {
-    return project ? repoName === name : who?.toLowerCase() === name.toLowerCase();
-  }
-  for (const task of report.tasks) {
-    if (task.pulls.some(({ repo, pull }) => match(repo, pull.author?.login ?? null))) {
-      rows.push({ text: `Задача   ${task.key} · ${task.title}`, task: task.key });
-    }
-  }
-  const pending = report.queue.filter(item => match(item.repo, item.pull.author?.login ?? null));
-  for (const item of pending) {
-    rows.push({ text: `Сейчас   ${item.status.padEnd(12)} ${item.repo}#${item.pull.number}  ${item.pull.title}`,
-      title: item.pull.title, url: item.pull.url });
-  }
-  for (const source of report.snapshot.repos) {
-    for (const issue of source.issues) {
-      if (issue.state !== "OPEN" || !match(source.info.name, issue.author?.login ?? null)) continue;
-      rows.push({ text: `Сейчас   Открыта issue  ${source.info.name}#${issue.number}  ${issue.title}`, title: issue.title, url: issue.url });
-    }
-  }
-  for (const event of report.events.filter(item => match(item.repo, item.who))) {
-    const owner = project ? (event.who ?? "без логина") : event.repo;
-    rows.push({ text: `${stamp(event.when)}  ${event.kind.padEnd(14)} ${owner} ${event.ref}  ${event.title}`,
-      title: event.title, url: event.url });
-  }
-  const branch = repo ? ` · ${repo.info.defaultBranchRef?.name ?? "без ветки"}${repo.info.isArchived ? " · архив" : ""}` : "";
+export function commitList(branch: Branch, width: number, person?: string): Panel {
+  const cols = [
+    { title: "Коммит", size: 8, priority: 1 },
+    { title: "Изменение", size: 14, priority: 0, grow: true },
+    { title: "Автор", size: 15, priority: 2 },
+    { title: "Дата ↓", size: 16, priority: 3 },
+  ];
+  const format = table(width, cols);
 
-  return { header: `${name}${branch} · ${stats.merged} слито · ${stats.reviews} ревью · ${stats.commits} коммитов`, rows };
+  return {
+    header: format(cols.map((col) => col.title)),
+    rows: branch.commits
+      .filter((c) => !person || c.authors.some((name) => name.toLowerCase() === person.toLowerCase()))
+      .map((commit) => ({
+        text: format([
+          commit.oid.slice(0, 8),
+          commit.messageHeadline,
+          commit.authors.join(", "),
+          stamp(commit.committedDate),
+        ]),
+        commit,
+        search: [commit.oid, commit.messageHeadline, ...commit.authors].join(" "),
+      })),
+  };
 }
 
-export function panel(tab: Tab, report: Report, width: number, selection?: Selection): Panel {
-  if (selection) return details(report, selection);
-  if (tab === "Сводка") return overview(report);
-  if (tab === "Задачи") {
-    const rows = report.tasks.map(task => {
-      const repos = [...new Set(task.pulls.map(part => part.repo))];
-      const authors = [...new Set(task.pulls.map(part => part.pull.author?.login).filter(Boolean))];
+export function peopleTable(branch: Branch, width: number): Panel {
+  const cols = [
+    { title: "Участник", size: 12, priority: 0, grow: true },
+    { title: "Коммиты", size: 7, priority: 1, right: true },
+    { title: "Совместно", size: 9, priority: 4, right: true },
+    { title: "+ строк", size: 8, priority: 2, right: true },
+    { title: "− строк", size: 8, priority: 3, right: true },
+    { title: "Отправлял", size: 9, priority: 5 },
+  ];
+  const format = table(width, cols);
 
-      return { text: `${task.key}  ·  ${task.pulls.length} PR / ${repos.length} реп.  ·  ${task.title}  ·  ${repos.join(", ")}  ·  ${authors.join(", ")}`, task: task.key, info: task };
-    });
+  return {
+    header: format(cols.map((col) => col.title)),
+    rows: contributions(branch).map((person) => ({
+      text: format([
+        person.name,
+        String(person.commits),
+        String(person.shared),
+        String(person.added),
+        String(person.removed),
+        person.sent ? "да" : "нет данных",
+      ]),
+      person: person.name,
+    })),
+  };
+}
 
-    return { header: "Задача   ·   Объём координации   ·   Название   ·   Репозитории и авторы", rows };
-  }
-  if (tab !== "Очередь PR") return table(tab, report, width);
-  const rows = report.queue.map(({ repo, pull, status }) => {
-    const age = Math.max(0, report.snapshot.end - Date.parse(pull.createdAt)) / 3_600_000;
-
-    return { text: `${duration(age).padStart(7)}  ${status.padEnd(11)} ${repo}#${pull.number}  ${pull.author?.login ?? "без логина"}  ${pull.title}`,
-      url: pull.url, title: pull.title };
-  });
-
-  return { header: "Возраст  Ревью       Репозиторий и PR   Автор   Название", rows };
+export function branchFacts(branch: Branch, end: number): string[] {
+  return [
+    branch.repo + " / " + branch.name,
+    branch.state +
+      (branch.pr ? " · PR #" + branch.pr : "") +
+      (branch.owner !== branch.url.split("/").slice(3, 5).join("/") ? " · " + branch.owner : ""),
+    "Создана " +
+      stamp(branch.created) +
+      "   ·   Обновлена " +
+      stamp(branch.updated) +
+      (!branch.updatedByEvent && branch.commits[0]?.committedDate === branch.updated ? " (по коммиту)" : "") +
+      "   ·   В работе " +
+      elapsed(branch, end),
+    "Последняя отправка: " + (branch.pusher ?? "автор неизвестен") + "   ·   Коммитов " + branch.commits.length,
+    ...(!branch.created && branch.opened ? ["Запрос на слияние открыт " + stamp(branch.opened)] : []),
+    ...(branch.scope === "period" ? ["Показаны изменения за выбранный период"] : []),
+  ];
 }

@@ -20,25 +20,38 @@ test("До получения общего количества индикато
 });
 
 test("Компоновка широкого терминала, панели Herdr и компактного окна укладывается в сетку", () => {
-  for (const [width, height] of [[132, 30], [80, 24], [48, 16], [36, 9]]) {
+  for (const [width, height] of [
+    [168, 32],
+    [132, 30],
+    [80, 24],
+    [48, 16],
+    [36, 9],
+  ]) {
     const regions = layout(width, height, true);
-    assert.equal(!!regions.nav, width >= 76);
-    assert.equal(!!regions.preview, width >= 116);
+    assert.equal(!!regions.nav, width >= 98);
+    assert.equal(!!regions.preview, width >= 158);
     const { main, body } = regions;
     assert.ok(body.y + body.h <= main.y + main.h - 1);
     const screen = new Surface(width, height);
-    chrome(screen, regions, { org: "pksep", days: 30, tab: "Задачи", title: "Задачи", graph: "", tick: 0, hints: "Enter открыть  q выход" });
+    chrome(screen, regions, {
+      org: "pksep",
+      days: 30,
+      tab: "Сводка",
+      title: "Последние ветки",
+      tick: 0,
+      hints: "Enter открыть  q выход",
+    });
     loadingPane(screen, body, { label: "Репозитории", completed: 12, total: 37, active: ["пример"] }, 0);
     const plain = screen.lines(false);
     assert.equal(plain.length, height);
-    assert.ok(plain.every(line => cellWidth(line) === width));
+    assert.ok(plain.every((line) => cellWidth(line) === width));
     assert.deepEqual(screen.lines(true).map(stripVTControlCharacters), plain);
   }
 });
 
 test("Широкие символы и emoji сохраняют границы панели, управляющие коды остаются текстом", () => {
   const screen = new Surface(9, 1);
-  screen.put(0, 0, "A界👩‍💻e\u0301", "mint");
+  screen.put(0, 0, "A界👩‍💻e\u0301", "accent");
   screen.put(7, 0, "XYZ", "quiet", 2);
   assert.equal(cellWidth(screen.lines(false)[0]), 9);
   assert.deepEqual(wrapLine("界👩‍💻e\u0301", 2), ["界", "👩‍💻", "e\u0301"]);

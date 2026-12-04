@@ -2,14 +2,14 @@
   "name": "github-team-tui",
   "version": "0.1.0",
   "private": true,
-  "description": "Personal terminal workspace for reviewing engineering tasks across a GitHub organization.",
+  "description": "Personal terminal workspace for reviewing branches and commits across a GitHub organization.",
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "start": "node src/cli.ts",
-    "test": "node --test test/metrics.test.ts test/task-review.test.ts test/terminal.test.ts",
+    "test": "node --test test/domain.test.ts test/review.test.ts test/terminal.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

@@ -8,7 +8,9 @@ import type { MemberHistory, MemberWork } from "./member.ts";
 import { collectMaterial } from "./material.ts";
 import { assess } from "./assessment.ts";
 import type { Assessment } from "./assessment.ts";
-import { reviewChange } from "./architecture-review.ts";
+import { dimensions, reviewChange } from "./architecture-review.ts";
+import { configuredModel, readSettings, setup } from "./settings.ts";
+import type { ModelConnection } from "./model-api.ts";
 import {
   accountList,
   branchFacts,
@@ -27,18 +29,25 @@ import { branchPreview, chrome, layout, loadingPane } from "./workspace.ts";
 
 const help = [
   "GitHub Team TUI · Ветки организации",
-  "npm start -- [--org pksep] [--days 30] [--team SLUG | --members LOGIN,LOGIN] [--report]",
-  "npm start -- --branch проект:ветка [--commit SHA] [--ai]",
+  "npm start -- [--setup] [--org организация] [--days 30] [--team SLUG | --members LOGIN,LOGIN] [--report]",
+  "npm start -- --branch проект:ветка [--commit SHA]",
   "1…3 разделы · Tab следующий раздел · ↑↓ выбор · Enter открыть · Esc назад",
-  "s сортировка · / поиск · k коммиты · e источники · a разбор моделью",
+  "s сортировка · / поиск · k коммиты · e источники · a повторить при ошибке",
   "p период 7/30/90 дней · r обновить · c цвет · q выход",
 ].join("\n");
 
-type Config = Options & { report: boolean; branch: string | null; commit: string | null; ai: boolean };
+type Config = Options & {
+  report: boolean;
+  branch: string | null;
+  commit: string | null;
+  ai: boolean;
+  setup: boolean;
+  connection?: ModelConnection;
+};
 
 function options(args: string[]): Config {
   const config: Config = {
-    org: "pksep",
+    org: "",
     days: 30,
     members: null,
     team: null,
@@ -46,9 +55,14 @@ function options(args: string[]): Config {
     branch: null,
     commit: null,
     ai: false,
+    setup: false,
   };
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
+    if (key === "--setup") {
+      config.setup = true;
+      continue;
+    }
     if (key === "--report") {
       config.report = true;
       continue;
@@ -85,7 +99,14 @@ function options(args: string[]): Config {
 
 async function analyze(org: string, branch: Branch, commit?: Commit, signal?: AbortSignal): Promise<Assessment> {
   const material = await collectMaterial(org, branch, commit, signal);
-  return assess({ key: commit ? commit.oid.slice(0, 8) : branch.name, title: material.meta.title }, [material]);
+  return assess(
+    {
+      key: commit ? commit.oid : branch.name,
+      kind: commit ? "Коммит" : "Ветка",
+      title: commit ? material.meta.title : (branch.title ?? material.meta.title),
+    },
+    [material],
+  );
 }
 
 async function printReport(config: Config): Promise<void> {
@@ -106,12 +127,18 @@ async function printReport(config: Config): Promise<void> {
     const found = config.commit ? branch.commits.filter((c) => c.oid.startsWith(config.commit!)) : [];
     if (config.commit && found.length !== 1) throw new Error("Укажите однозначный номер коммита этой ветки.");
     const assessment = await analyze(snapshot.org, branch, found[0]);
-    lines.push(...branchFacts(branch, snapshot.end), "", ...assessment.lines);
+    lines.push(...branchFacts(branch, snapshot.end), "");
+    try {
+      lines.push(...(await reviewChange(assessment, config.connection!)));
+    } catch (error) {
+      lines.push("Разбор ИИ не получен. " + message(error));
+      process.exitCode = 1;
+    }
+    lines.push("", ...assessment.lines);
     if (!config.commit) {
       for (const list of [peopleTable(branch, 110), commitList(branch, 110)])
         lines.push("", list.header, ...list.rows.map((r) => r.text));
     }
-    if (config.ai) lines.push("", ...(await reviewChange(assessment)));
   } else {
     for (const tab of tabs) {
       const list = tab === "Сводка" ? branchList(report, 116) : accountList(report, tab, "Коммиты", 116);
@@ -173,6 +200,8 @@ async function interactive(config: Config): Promise<void> {
   let rows: Row[] = [];
   let capacity = 1;
   let stopped = false;
+  const session = new AbortController();
+  const runningReviews = new Set<Promise<string[]>>();
   const current = (): Page => stack[stack.length - 1];
 
   function title(p: Page): string {
@@ -238,10 +267,12 @@ async function interactive(config: Config): Promise<void> {
     else items.push(...words(branchFacts(branch, report.snapshot.end), width));
     items.push({ text: "" });
     if (p.assessment) {
-      items.push(...words(p.assessment.lines.slice(1), width));
-      if (p.model) items.push({ text: "" }, ...words(p.model, width));
+      if (p.model) items.push(...words(p.model, width), { text: "" });
+      else if (p.loading) items.push({ text: "Готовится разбор ИИ…" });
+      if (p.failure) items.push(...words(["Разбор ИИ не получен. " + p.failure], width), { text: "" });
+      items.push(...words(p.assessment.lines, width));
     } else if (p.loading) items.push({ text: "Читаю изменения…" });
-    if (p.failure) items.push(...words([p.failure], width));
+    if (p.failure && !p.assessment) items.push(...words([p.failure], width));
     if (!p.commit) {
       const people = peopleTable(branch, width);
       items.push(
@@ -281,7 +312,9 @@ async function interactive(config: Config): Promise<void> {
       p.kind === "member"
         ? "Enter ветки  Esc назад  ↑↓ листать" + (historyError ? "  r повторить" : "")
         : detail
-          ? (p.kind === "branch" ? "k коммиты  " : "") + "a оценка ИИ  e источники  Esc назад  ↑↓ листать"
+          ? (p.kind === "branch" ? "k коммиты  " : "") +
+            (p.failure ? "a повторить  " : "") +
+            "e источники  Esc назад  ↑↓ листать"
           : p.kind === "root" || p.kind === "branches" || p.kind === "commits"
             ? "Enter открыть  " +
               (p.kind === "root" && tab !== "Сводка" ? "s сортировка  " : "") +
@@ -309,10 +342,8 @@ async function interactive(config: Config): Promise<void> {
     for (const [i, row] of rows.slice(p.top, p.top + capacity).entries()) {
       const selected = i + p.top === p.index;
       const heading = [
-        "Что изменилось",
-        "Сложность",
-        "Решение",
-        "Качество",
+        ...dimensions,
+        "Объём изменений",
         "Полнота",
         "Вклад участников",
         "Чем занимался",
@@ -396,21 +427,31 @@ async function interactive(config: Config): Promise<void> {
     }
   }
 
-  async function review(p: Page, model = false): Promise<void> {
-    if (p.loading || (model && !p.assessment)) return;
+  async function review(p: Page): Promise<void> {
+    if (p.loading || p.model) return;
     const controller = new AbortController();
     p.controller = controller;
     p.failure = undefined;
     p.loading = {
-      label: model ? "Разбор моделью" : "Читаю изменения",
+      label: "Читаю изменения",
       completed: 0,
       total: null,
       active: [p.branch!.name],
     };
     draw();
     try {
-      if (model) p.model = await reviewChange(p.assessment!, controller.signal);
-      else p.assessment = await analyze(config.org, p.branch!, p.commit, controller.signal);
+      p.assessment ??= await analyze(config.org, p.branch!, p.commit, controller.signal);
+      controller.signal.throwIfAborted();
+      p.loading.label = "Проверяю разбор ИИ";
+      draw();
+      // Once submitted, finish and save the review even if the user browses to another card.
+      const result = reviewChange(p.assessment, config.connection!, session.signal);
+      runningReviews.add(result);
+      try {
+        p.model = await result;
+      } finally {
+        runningReviews.delete(result);
+      }
     } catch (error) {
       if (!controller.signal.aborted) p.failure = message(error);
     } finally {
@@ -495,7 +536,7 @@ async function interactive(config: Config): Promise<void> {
     else if (value === "k" && p.kind === "branch") open(page("commits", { branch: p.branch }));
     else if (value === "e" && p.assessment && ["branch", "commit"].includes(p.kind))
       open(page("sources", { assessment: p.assessment }));
-    else if (value === "a" && p.assessment && ["branch", "commit"].includes(p.kind)) void review(p, true);
+    else if (value === "a" && p.failure && ["branch", "commit"].includes(p.kind)) void review(p);
     draw();
   }
 
@@ -519,6 +560,7 @@ async function interactive(config: Config): Promise<void> {
     await done;
   } finally {
     stopped = true;
+    session.abort();
     historyRequest?.abort();
     clearInterval(timer);
     reset();
@@ -529,6 +571,7 @@ async function interactive(config: Config): Promise<void> {
     process.off("SIGTERM", close);
     process.off("SIGINT", close);
     output.write("\x1b[0m\x1b[?25h\x1b[?1049l");
+    await Promise.allSettled(runningReviews);
   }
 }
 
@@ -537,7 +580,23 @@ try {
   if (args.includes("--help") || args.includes("-h")) console.log(help);
   else {
     const config = options(args);
-    if (config.report || config.branch || !process.stdin.isTTY || !process.stdout.isTTY) await printReport(config);
+    const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    const screen = tty && !config.report && !config.branch;
+    if (config.setup && !tty) throw new Error("Запустите --setup в интерактивном терминале.");
+    let saved = await readSettings().catch((error) => {
+      if (!config.setup) throw error;
+      return undefined;
+    });
+    const org = config.org || process.env.TEAM_REVIEW_ORG;
+    if (config.setup || (screen && !saved)) {
+      const result = await setup(saved, org);
+      saved = result.settings;
+      config.org = saved.org;
+      config.connection = result.connection;
+    } else config.org = org || saved?.org || "";
+    if (!config.org) throw new Error("Укажите организацию через --org или запустите приложение для настройки.");
+    if (screen || config.branch) config.connection ??= await configuredModel(saved, tty);
+    if (!screen) await printReport(config);
     else {
       await interactive(config);
       process.exit(0);

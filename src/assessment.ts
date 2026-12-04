@@ -3,7 +3,14 @@ import type { Material } from "./material.ts";
 
 export type Evidence = { id: string; kind: string; label: string; text: string; url: string };
 
-export type Assessment = { lines: string[]; evidence: Evidence[] };
+type Subject = { key: string; title: string; kind: "Ветка" | "Коммит" };
+
+export type Assessment = {
+  subject: Subject;
+  revisions: { repo: string; url: string; base: string; head: string }[];
+  lines: string[];
+  evidence: Evidence[];
+};
 
 type DiffLine = { sign: "+" | "-"; line: number; text: string };
 
@@ -68,24 +75,6 @@ function narrative(text: string): string[] {
     });
 }
 
-const rationale =
-  /потому что|поэтому|чтобы|поскольку|вместо|выбра(?:н|ли)|решили|отказались|альтернатив|использован.{0,30}существующ|повторно использу|обратн\S* совместим|trade.?off|because|instead of|we chose|reuse existing|in order to|backward.compatib/i;
-
-function decisions(lines: string[]): string[] {
-  let section = false;
-  const selected: string[] = [];
-  for (const line of lines) {
-    if (/^#{1,6}\s/.test(line)) {
-      section = /архитектур|обоснование|варианты|^#+\s*(?:решение|decision|rationale|trade.?offs?)\s*$/i.test(line);
-    } else if (section || rationale.test(line)) selected.push(line);
-  }
-
-  return selected;
-}
-
-const assertion =
-  /\b(?:expect\s*\(|assert(?:[.(]|_[\w]+\()|assert[A-Z]\w*\(|assert(?:_eq|_ne)?!\(|t\.(?:equal|ok|deepEqual)\()/;
-
 function dependencies(rows: DiffLine[], sign: "+" | "-", path: string): Map<string, DiffLine> {
   const result = new Map<string, DiffLine>();
   let pattern = /(?:\bfrom\s+|\bimport\s*(?:\(\s*)?|\brequire\(\s*)["']([^"']+)["']/g;
@@ -132,20 +121,17 @@ function resolveTarget(source: string, specifier: string, names: Set<string>): s
   return matched.length === 1 ? matched[0] : undefined;
 }
 
-export function assess(task: { key: string; title: string }, materials: Material[]): Assessment {
+export function assess(task: Subject, materials: Material[]): Assessment {
   const evidence: Evidence[] = [];
   const paths = new Set<string>();
   const schemas = new Set<string>();
   const folders = new Set<string>();
   const confirmed = new Set<string>();
   const changedImports = new Set<string>();
-  const reasons: string[] = [];
-  const findings: string[] = [];
   let plus = 0;
   let minus = 0;
   let unavailable = 0;
   let notReturned = 0;
-  let assertions = 0;
 
   function cite(kind: string, label: string, text: string, url: string): string {
     const id = "E" + (evidence.length + 1);
@@ -165,10 +151,7 @@ export function assess(task: { key: string; title: string }, materials: Material
       const bot = note.user?.type === "Bot" || note.user?.login.endsWith("[bot]");
       const source =
         note.html_url === meta.html_url ? "описание изменения" : "комментарий " + (note.user?.login ?? "GitHub");
-      const id = cite("Обсуждение", ref + " · " + source + (bot ? " (бот)" : ""), body, note.html_url);
-      if (!bot) {
-        for (const line of decisions(body.split("\n"))) reasons.push(`[${id}] ${line}`);
-      }
+      cite("Обсуждение", ref + " · " + source + (bot ? " (бот)" : ""), body, note.html_url);
     }
 
     const included = files.filter((file) => !/^\.github\/(actions|workflows)\//i.test(file.filename));
@@ -190,42 +173,16 @@ export function assess(task: { key: string; title: string }, materials: Material
       }
 
       const rows = diffLines(file.patch ?? "");
-      const added = rows.filter((row) => row.sign === "+");
+      const additions = rows.filter((row) => row.sign === "+").length;
       if (
-        added.length < file.additions ||
-        rows.length - added.length < file.deletions ||
+        additions < file.additions ||
+        rows.length - additions < file.deletions ||
         (!file.patch && file.status !== "renamed" && !file.additions && !file.deletions)
       )
         unavailable++;
       if (!rows.length) continue;
       const fileUrl = file.blob_url || meta.html_url + "/files";
-      const fileId = cite(kind, ref + " " + path, file.patch!, fileUrl);
-      if (kind === "Документ") {
-        if (/(?:^|\/)(?:adr|decisions?|architecture)(?:\/|\.|$)/i.test(path)) {
-          for (const row of added.filter((item) => rationale.test(item.text)))
-            reasons.push(`[${fileId}] ${row.text.trim()}`);
-        }
-        continue;
-      }
-      if (kind === "Тест" && added.some((row) => assertion.test(row.text))) {
-        assertions++;
-      }
-      if (kind === "Реализация") {
-        const silent = added.find((row) => /\bcatch\s*(?:\([^)]*\)\s*)?\{\s*\}/.test(row.text));
-        if (silent)
-          findings.push(
-            `[${fileId}] Пустой обработчик исключения в ${path}, строка ${silent.line}. Проверьте, как вызывающий код узнаёт о сбое.`,
-          );
-      }
-      if (kind === "Схема данных") {
-        const drop = added.find((row) =>
-          /^\s*(?:DROP (?:TABLE|COLUMN)\b|ALTER TABLE\b.*\bDROP COLUMN\b)/i.test(row.text),
-        );
-        if (drop)
-          findings.push(
-            `[${fileId}] Удаление структуры данных в ${path}, строка ${drop.line}. Проверьте миграцию старых данных и порядок обновления потребителей.`,
-          );
-      }
+      cite(kind, ref + " " + path, file.patch!, fileUrl);
       if (!/\.(?:[cm]?[jt]sx?|vue|svelte|rs|kts?|py)$/i.test(path)) continue;
       const oldDeps = dependencies(rows, "-", file.previous_filename ?? path);
       const newDeps = dependencies(rows, "+", path);
@@ -255,51 +212,15 @@ export function assess(task: { key: string; title: string }, materials: Material
   }
 
   const areas = [...folders].map((folder) => folder.slice(folder.indexOf("/") + 1)).sort();
-  const reason = reasons.find((line) => /[а-яё]{3}/i.test(line));
-  const shortReason = reason
-    ? reason.slice(0, 170)
-    : reasons.length
-      ? "Обоснование есть в исходных материалах."
-      : "В материалах не нашлось объяснения выбора.";
-  const risk = findings[0]?.split(". ")[0];
-  const headline = materials
-    .map((item) => item.meta.title.trim())
-    .find((title) => /[а-яё]{3}/i.test(title) && title !== task.key);
   const delta = materials.some((item) => item.unknownLineCounts)
     ? "Объём строк неизвестен."
     : "+" + plus + " / -" + minus + " строк.";
   const lines = [
-    task.key,
-    "Что изменилось",
-    (headline ? headline.slice(0, 120) + ". " : "") +
-      "Файлов " +
-      paths.size +
-      " · " +
-      delta +
-      (areas.length
-        ? " Где: " + areas.slice(0, 2).join(", ") + (areas.length > 2 ? " и ещё " + (areas.length - 2) : "") + "."
-        : ""),
-    "Сложность",
-    (folders.size > 1
-      ? "Правки в нескольких частях проекта (" + folders.size + " каталогов)."
-      : folders.size
-        ? "Правки кода в одном каталоге."
-        : "Правок кода в доступных файлах не видно.") +
-      " Изменений подключений: " +
-      changedImports.size +
-      ", из них между изменёнными файлами: " +
-      confirmed.size +
-      "." +
-      (schemas.size ? " Меняется структура данных." : ""),
-    "Решение",
-    shortReason,
-    "Качество",
-    risk
-      ? risk + "."
-      : assertions
-        ? "Добавлены проверки в тестах. Файлов с такими проверками: " + assertions + ". Результат запуска неизвестен."
-        : "В изменениях не видно новых проверок поведения. Для вывода о качестве нужно прочитать код.",
+    "Объём изменений",
+    "Файлов " + paths.size + " · " + delta + (areas.length ? " Каталогов с правками кода: " + areas.length + "." : ""),
+    "Изменений подключений: " + changedImports.size + ", из них между изменёнными файлами: " + confirmed.size + ".",
   ];
+  if (schemas.size) lines.push("Файлов со схемой данных: " + schemas.size + ".");
   if (unavailable || notReturned)
     lines.push(
       "Полнота",
@@ -307,5 +228,15 @@ export function assess(task: { key: string; title: string }, materials: Material
     );
   lines.push(...materials.flatMap((item) => (item.limitation ? [item.limitation] : [])));
 
-  return { lines, evidence };
+  return {
+    subject: task,
+    revisions: materials.map(({ repo, meta }) => ({
+      repo,
+      url: meta.html_url,
+      base: meta.base.sha,
+      head: meta.head.sha,
+    })),
+    lines,
+    evidence,
+  };
 }

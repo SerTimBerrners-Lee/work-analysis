@@ -61,6 +61,7 @@ export function activityInfo(events: Activity[]): {
   pusher: string | null;
   senders: string[];
   sendHistory: Record<string, string[]>;
+  pushHistory: Record<string, string[]>;
 } {
   const ordered = [...events].sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
   const createdIndex = ordered.findIndex((event) => event.activity_type === "branch_creation");
@@ -69,12 +70,17 @@ export function activityInfo(events: Activity[]): {
   const senders = [...new Set(changes.flatMap((event) => (event.actor ? [event.actor.login] : [])))];
 
   const sendHistory: Record<string, string[]> = Object.create(null);
+  const pushHistory: Record<string, string[]> = Object.create(null);
   for (const event of ordered) {
     if (!event.actor || event.activity_type === "branch_deletion") continue;
-    (sendHistory[event.actor.login.toLowerCase()] ??= []).push(event.timestamp);
+    const login = event.actor.login.toLowerCase();
+    (sendHistory[login] ??= []).push(event.timestamp);
+    if (event.activity_type === "push" || event.activity_type === "force_push")
+      (pushHistory[login] ??= []).push(event.timestamp);
   }
   return {
     sendHistory,
+    pushHistory,
     created: createdIndex < 0 ? null : ordered[createdIndex].timestamp,
     updated: changes[0]?.timestamp ?? null,
     pusher: changes[0]?.actor?.login ?? null,
@@ -478,6 +484,7 @@ async function loadProject(
       pusher: facts.pusher,
       senders: facts.senders,
       sendHistory: facts.sendHistory,
+      pushHistory: facts.pushHistory,
       updatedByEvent: updated === facts.updated,
       commits,
       state,

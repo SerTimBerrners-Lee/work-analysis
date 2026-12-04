@@ -76,6 +76,7 @@ type Frame = {
   tab: Tab;
   title: string;
   report?: Report;
+  memberCount?: number | null;
   progress?: LoadProgress;
   error?: string;
   notice?: string;
@@ -100,7 +101,11 @@ export function chrome(screen: Surface, regions: ReturnType<typeof layout>, fram
   if (width >= 37) screen.put(20, 0, "/ " + frame.org, "accent", Math.max(8, width - right.length - 23));
   if (width >= 44) screen.put(width - right.length - 1, 0, right, "quiet");
   const counts = frame.report
-    ? [frame.report.branches.length, frame.report.projects.length, frame.report.people.length]
+    ? [
+        frame.report.branches.length,
+        frame.report.projects.length,
+        frame.memberCount === null ? undefined : (frame.memberCount ?? frame.report.people.length),
+      ]
     : [];
   if (nav) {
     screen.box(nav, "Разделы");

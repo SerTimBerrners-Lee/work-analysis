@@ -34,6 +34,7 @@ const first: Branch = {
   pusher: "Sam",
   senders: ["Sam"],
   sendHistory: { sam: [late] },
+  pushHistory: { sam: [late] },
   commits: [c2, c1],
   scope: "diff",
   pr: null,
@@ -157,6 +158,9 @@ test("Повторное создание имени отделяет прежн
   assert.equal(result.created, "2026-11-01");
   assert.equal(result.pusher, "Sam");
   assert.deepEqual(result.senders, ["Sam", "Alice"]);
+  assert.deepEqual(result.pushHistory.sam, [early]);
+  assert.equal(result.pushHistory.alice, undefined);
+  assert.deepEqual(activityInfo([event("force_push", late, "Sam")]).pushHistory.sam, [late]);
   assert.equal(activityInfo([event("push", early, "Sam")]).created, null);
 });
 

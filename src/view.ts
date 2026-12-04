@@ -1,6 +1,6 @@
 import type { Account, Branch, Commit, Report } from "./domain.ts";
 import { contributions } from "./domain.ts";
-import { comparisonPeriods, memberWork, totals } from "./member.ts";
+import { comparisonPeriods, memberTopics, memberWork, totals } from "./member.ts";
 import type { MemberHistory, MemberWork } from "./member.ts";
 import { cellWidth, clean, wrapLine } from "./terminal.ts";
 
@@ -221,6 +221,7 @@ export function memberPanel(
   history?: MemberHistory,
   error?: string,
   warnings = false,
+  profile: { analysis?: string[]; failure?: string; firstCommit?: number } = {},
 ): Panel {
   const rows: Row[] = [];
   function lines(...values: string[]): void {
@@ -228,32 +229,64 @@ export function memberPanel(
   }
   const { previous } = comparisonPeriods(period);
   const range = (p: { start: number; end: number }): string => stamp(p.start) + " → " + stamp(p.end);
-  lines("Чем занимался");
-  if (!work.topics.length) lines("За этот период в доступных ветках нет коммитов и отправок участника.");
-  else {
-    if (work.commits)
-      lines(
-        "В " + work.projects[0] + " учтено " + work.leadingCommits + " из " + work.commits + " коммитов участника.",
-      );
-    else
-      lines(
-        "Отправлял изменения в " +
-          work.projects.slice(0, 3).join(", ") +
-          (work.projects.length > 3 ? " и ещё " + (work.projects.length - 3) : "") +
-          ".",
-      );
-    const ordered = [...work.topics].sort(
-      (a, b) =>
-        Number(a.branch.state === "Основная") - Number(b.branch.state === "Основная") ||
-        b.count - a.count ||
-        b.latest.localeCompare(a.latest),
+  const project = work.projects[0] ?? history?.known.projects[0];
+  const knownDate = project
+    ? Math.min(
+        work.firstSeen[project] ?? Infinity,
+        history?.known.firstSeen[project] ?? Infinity,
+        profile.firstCommit ?? Infinity,
+      )
+    : Infinity;
+  lines("О пользователе");
+  if (project && Number.isFinite(knownDate)) {
+    const days = Math.max(0, Math.floor((period.end - knownDate) / 86400000));
+    const first = new Date(knownDate);
+    const last = new Date(period.end);
+    const months = Math.max(
+      0,
+      (last.getFullYear() - first.getFullYear()) * 12 +
+        last.getMonth() -
+        first.getMonth() -
+        Number(last.getDate() < first.getDate()),
     );
-    for (const { branch, count, headline } of ordered.slice(0, 3)) {
-      const subject = branch.title ?? (headline ? "Коммит «" + headline + "»" : branch.name);
-      lines("• " + subject + " · " + branch.repo + (count ? " · коммитов " + count : " · отправлял изменения"));
-    }
-    if (work.shared) lines("Совместных коммитов: " + work.shared + ".");
+    const duration =
+      months >= 12
+        ? Math.floor(months / 12) + " г." + (months % 12 ? " " + (months % 12) + " мес." : "")
+        : months
+          ? months + " мес."
+          : days + " дн.";
+    lines(
+      "Участие в " +
+        project +
+        " · " +
+        (days ? "не менее " + duration : "первый день наблюдений") +
+        " · с " +
+        stamp(knownDate).slice(0, 10) +
+        ".",
+    );
+  } else lines("Первое участие в проектах пока не установлено.");
+  if (!work.topics.length) lines("В выбранном периоде личных коммитов и отправок не найдено.");
+  else if (!profile.analysis?.some((line) => line.startsWith("Чем занимается ·"))) {
+    const topic = work.topics[0];
+    lines("Чем занимался · " + (topic.branch.title ?? topic.branch.name) + " (" + topic.branch.repo + ").");
   }
+  const axes = profile.analysis?.filter((line) => /^(Выборка|Масштаб|Связи|Надёжность) ·/.test(line)) ?? [];
+  if (profile.analysis) lines(...profile.analysis.filter((line) => !axes.includes(line)));
+  else if (profile.failure) lines("Оценка ИИ недоступна · " + profile.failure + " · a повторить");
+  else lines("Готовится оценка по личным изменениям…");
+  if (history) {
+    lines("Динамика · " + history.comparison);
+    for (const text of history.observations) lines("Изменение ритма · " + text);
+  } else lines(error ? "Динамика · история для сравнения недоступна." : "Динамика · загружается предыдущий период.");
+  lines("", "Последние задачи");
+  const recent = memberTopics(work, history?.known);
+  if (!recent.length) lines("В доступной истории веток нет.");
+  for (const { branch, latest } of recent.slice(0, 3)) {
+    const title = branch.title ?? branch.name;
+    for (const row of words(["› " + title + " · " + branch.repo + "/" + branch.name + " · " + stamp(latest)], width))
+      rows.push({ ...row, branch });
+  }
+  lines("› Открыть ветки (" + recent.length + ")");
   lines("", "Сравнение периодов", "Сейчас   " + range(period), "Раньше   " + range(previous));
   const statsWidth = Math.min(width, 53);
   const fmt = table(statsWidth, [
@@ -321,7 +354,7 @@ export function memberPanel(
     }
   } else lines(error ? "История недоступна. " + error + " · r повторить" : "Загружается история предыдущих периодов…");
   if (warnings) lines("Часть истории может быть неполной.");
-  lines("", "› Открыть ветки (" + work.topics.length + ")");
+  if (axes.length) lines("", "Основания грейда", ...axes);
 
   return { header: "Обзор участника", rows };
 }

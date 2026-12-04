@@ -56,6 +56,8 @@ export type Snapshot = { org: string; start: number; end: number; repos: Repo[];
 
 export type Options = { org: string; days: number; members: string[] | null; team: string | null };
 
+export type LoadProgress = { label: string; completed: number; total: number | null; active: string[] };
+
 type Variables = Record<string, string | number | null>;
 
 export async function github(args: string[], signal?: AbortSignal): Promise<string> {
@@ -200,28 +202,38 @@ async function commits(org: string, info: RepoInfo, since: string, until: string
   });
 }
 
-export async function collect(options: Options, progress: (message: string) => void, pullsOnly = false): Promise<Snapshot> {
+export async function collect(options: Options, progress: (value: LoadProgress) => void, pullsOnly = false): Promise<Snapshot> {
   const { org, days, team } = options;
   const end = Date.now();
   const start = end - days * 86_400_000;
   const since = new Date(start).toISOString();
   let members = options.members;
   if (team) {
+    progress({ label: "Состав команды", completed: 0, total: null, active: [team] });
     const response = await github(["--paginate", "--slurp",
       `orgs/${org}/teams/${team}/members?per_page=100`]);
     members = (JSON.parse(response) as { login: string }[][]).flat().map(user => user.login);
   }
 
+  progress({ label: "Каталог репозиториев", completed: 0, total: null, active: [org] });
   const repos = await inventory(org);
   const result: Repo[] = [];
+  const active = new Set<string>();
   let next = 0;
   let failure: Error | undefined;
+
+  function notify(): void {
+    progress({ label: "Репозитории", completed: result.length, total: repos.length, active: [...active] });
+  }
+
+  notify();
 
   async function worker(): Promise<void> {
     while (!failure && next < repos.length) {
       const info = repos[next++];
       try {
-        progress(`Сбор ${result.length}/${repos.length} · ${info.name}`);
+        active.add(info.name);
+        notify();
         const pulls = await workItems<Pull>(org, info, "pullRequests", since);
         for (const pull of pulls) {
           if (pull.reviews.pageInfo.hasNextPage) await completeReviews(org, info.name, pull);
@@ -231,6 +243,9 @@ export async function collect(options: Options, progress: (message: string) => v
         result.push({ info, pulls, issues, commits: history });
       } catch (error) {
         failure = new Error(info.name + ": " + (error instanceof Error ? error.message : String(error)));
+      } finally {
+        active.delete(info.name);
+        notify();
       }
     }
   }

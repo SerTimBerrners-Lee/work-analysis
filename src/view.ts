@@ -1,11 +1,12 @@
 import { duration, median } from "./metrics.ts";
 import type { Report, Stats } from "./metrics.ts";
+import type { Task } from "./tasks.ts";
 
 export type Tab = "Сводка" | "Проекты" | "Участники" | "Очередь PR" | "Задачи";
 export const tabs: Tab[] = ["Сводка", "Проекты", "Участники", "Очередь PR", "Задачи"];
 
 export type Selection = { type: "Проекты" | "Участники"; name: string };
-export type Row = { text: string; key?: Selection; url?: string; title?: string; task?: string };
+export type Row = { text: string; key?: Selection; url?: string; title?: string; task?: string; info?: Task };
 export type Panel = { header: string; rows: Row[] };
 
 export function clean(text: string): string {
@@ -64,10 +65,9 @@ function overview(report: Report): Panel {
 function table(tab: "Проекты" | "Участники", report: Report, width: number): Panel {
   const projects = tab === "Проекты";
   const source = projects ? report.projects : report.people;
-  const columns: [string, keyof Omit<Stats, "mergeHours">][] = [
-    ["PR+", "opened"], ["Слито", "merged"], ["Ревью", "reviews"], ["Коммиты", "commits"],
-    ["Откр.PR", "open"], ["Без рев.", "waiting"],
-  ];
+  const columns: [string, keyof Omit<Stats, "mergeHours">][] = [["PR+", "opened"], ["Слито", "merged"]];
+  if (width >= 42) columns.push(["Ревью", "reviews"], ["Коммиты", "commits"]);
+  if (width >= 60) columns.push(["Откр.PR", "open"], ["Без рев.", "waiting"]);
   if (width > 95 && projects) columns.push(["Issues*", "openIssues"]);
   const nameWidth = Math.max(12, Math.min(42, width - columns.reduce((n, [label]) => n + label.length + 2, 0) - 5));
   const rows = [...source.keys()].sort((a, b) => a.localeCompare(b)).map(name => {
@@ -124,7 +124,7 @@ export function panel(tab: Tab, report: Report, width: number, selection?: Selec
       const repos = [...new Set(task.pulls.map(part => part.repo))];
       const authors = [...new Set(task.pulls.map(part => part.pull.author?.login).filter(Boolean))];
 
-      return { text: `${task.key}  ·  ${task.pulls.length} PR / ${repos.length} реп.  ·  ${task.title}  ·  ${repos.join(", ")}  ·  ${authors.join(", ")}`, task: task.key };
+      return { text: `${task.key}  ·  ${task.pulls.length} PR / ${repos.length} реп.  ·  ${task.title}  ·  ${repos.join(", ")}  ·  ${authors.join(", ")}`, task: task.key, info: task };
     });
 
     return { header: "Задача   ·   Объём координации   ·   Название   ·   Репозитории и авторы", rows };

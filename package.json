@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/cli.ts",
-    "test": "node --test test/metrics.test.ts test/task-review.test.ts",
+    "test": "node --test test/metrics.test.ts test/task-review.test.ts test/terminal.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

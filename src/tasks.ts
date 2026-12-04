@@ -1,5 +1,5 @@
 import { github } from "./github.ts";
-import type { Pull, Snapshot } from "./github.ts";
+import type { LoadProgress, Pull, Snapshot } from "./github.ts";
 
 type TaskPull = { repo: string; pull: Pull };
 
@@ -75,9 +75,10 @@ async function list<T>(path: string, signal?: AbortSignal, maximum = Infinity): 
   }
 }
 
-export async function collectTask(org: string, task: Task, signal?: AbortSignal): Promise<Material[]> {
+export async function collectTask(org: string, task: Task, signal?: AbortSignal, progress?: (value: LoadProgress) => void): Promise<Material[]> {
   const materials: Material[] = [];
   for (const { repo, pull } of task.pulls) {
+    progress?.({ label: "Изменения PR", completed: materials.length, total: task.pulls.length, active: [repo + "#" + pull.number] });
     const root = "repos/" + encodeURIComponent(org) + "/" + encodeURIComponent(repo);
     const path = root + "/pulls/" + pull.number;
     const meta = await rest<Metadata>(path, signal);
@@ -108,6 +109,7 @@ export async function collectTask(org: string, task: Task, signal?: AbortSignal)
     }
 
     materials.push({ ref: repo + "#" + pull.number, repo, meta, files, notes: [...discussion, ...reviews, ...inline] });
+    progress?.({ label: "Изменения PR", completed: materials.length, total: task.pulls.length, active: [] });
   }
 
   return materials;

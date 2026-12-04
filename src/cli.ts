@@ -9,7 +9,8 @@ import { collectMaterial } from "./material.ts";
 import { assess } from "./assessment.ts";
 import type { Assessment } from "./assessment.ts";
 import { dimensions, reviewChange } from "./architecture-review.ts";
-import { configuredModel, readSettings, setup } from "./settings.ts";
+import { configuredModel, readSettings, setup, setupModel } from "./settings.ts";
+import { SelectionCancelled } from "./picker.ts";
 import type { ModelConnection } from "./model-api.ts";
 import {
   accountList,
@@ -34,6 +35,7 @@ const help = [
   "1…3 разделы · Tab следующий раздел · ↑↓ выбор · Enter открыть · Esc назад",
   "s сортировка · / поиск · k коммиты · e источники · a повторить при ошибке",
   "p период 7/30/90 дней · r обновить · c цвет · q выход",
+  "/model или m выбрать модель · /settings открыть настройки",
 ].join("\n");
 
 type Config = Options & {
@@ -176,11 +178,17 @@ function page(kind: PageKind, values: Partial<Page> = {}): Page {
   return { kind, index: 0, top: 0, search: "", editing: false, ...values };
 }
 
+function searchable(p: Page): boolean {
+  return ["root", "branches", "commits"].includes(p.kind);
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function interactive(config: Config): Promise<void> {
+type EditSettings = (command: "model" | "settings") => Promise<{ org: string; connection: ModelConnection }>;
+
+async function interactive(config: Config, editSettings: EditSettings): Promise<boolean> {
   const input = process.stdin;
   const output = process.stdout;
   let tab: Tab = "Сводка";
@@ -200,6 +208,11 @@ async function interactive(config: Config): Promise<void> {
   let rows: Row[] = [];
   let capacity = 1;
   let stopped = false;
+  let editingSettings = false;
+  let typed = "";
+  let beforeSearch = { search: "", index: 0, top: 0 };
+  let reload = false;
+  let modelNotice = "";
   const session = new AbortController();
   const runningReviews = new Set<Promise<string[]>>();
   const current = (): Page => stack[stack.length - 1];
@@ -292,7 +305,7 @@ async function interactive(config: Config): Promise<void> {
   }
 
   function draw(): void {
-    if (stopped) return;
+    if (stopped || editingSettings) return;
     const width = Math.max(12, output.columns || 80);
     const height = Math.max(6, output.rows || 24);
     const screen = new Surface(width, height);
@@ -319,9 +332,13 @@ async function interactive(config: Config): Promise<void> {
             ? "Enter открыть  " +
               (p.kind === "root" && tab !== "Сводка" ? "s сортировка  " : "") +
               (p.kind === "branches" && p.person ? "f отправленные  " : "") +
-              "/ поиск  Esc назад  r обновить  ? помощь  q выход"
+              "/ поиск  m модель  Esc назад  r обновить  ? помощь  q выход"
             : "↑↓ листать  Enter открыть  Esc назад";
-    const notice = p.editing || p.search ? "/ " + p.search + (p.editing ? "▏" : "") : undefined;
+    const notice = p.editing
+      ? "/" + (searchable(p) ? p.search : typed) + "▏"
+      : p.search
+        ? "/ " + p.search
+        : modelNotice || undefined;
     chrome(screen, regions, {
       org: config.org,
       days: config.days,
@@ -429,6 +446,7 @@ async function interactive(config: Config): Promise<void> {
 
   async function review(p: Page): Promise<void> {
     if (p.loading || p.model) return;
+    const connection = config.connection!;
     const controller = new AbortController();
     p.controller = controller;
     p.failure = undefined;
@@ -445,17 +463,20 @@ async function interactive(config: Config): Promise<void> {
       p.loading.label = "Проверяю разбор ИИ";
       draw();
       // Once submitted, finish and save the review even if the user browses to another card.
-      const result = reviewChange(p.assessment, config.connection!, session.signal);
+      if (config.connection !== connection) return;
+      const result = reviewChange(p.assessment, connection, session.signal);
       runningReviews.add(result);
       try {
-        p.model = await result;
+        const lines = await result;
+        if (config.connection === connection) p.model = lines;
       } finally {
         runningReviews.delete(result);
       }
     } catch (error) {
-      if (!controller.signal.aborted) p.failure = message(error);
+      if (!controller.signal.aborted && config.connection === connection) p.failure = message(error);
     } finally {
       p.loading = undefined;
+      if (!stopped && current() === p && config.connection !== connection) void review(p);
       draw();
     }
   }
@@ -487,6 +508,54 @@ async function interactive(config: Config): Promise<void> {
     }
   }
 
+  function reviewCurrent(): void {
+    const p = current();
+    if ((p.kind === "branch" || p.kind === "commit") && !p.failure) void review(p);
+  }
+
+  async function changeSettings(command: "model" | "settings"): Promise<void> {
+    if (editingSettings) return;
+    editingSettings = true;
+    input.off("keypress", keypress);
+    input.setRawMode(false);
+    output.write("\x1b[2J\x1b[H\x1b[?25h");
+    try {
+      const { connection, org } = await editSettings(command);
+      if (org !== config.org) {
+        config.org = org;
+        config.connection = connection;
+        reload = true;
+        finish();
+        return;
+      }
+      if (
+        connection.url !== config.connection!.url ||
+        connection.model !== config.connection!.model ||
+        connection.key !== config.connection!.key
+      ) {
+        config.connection = connection;
+        for (const p of stack) {
+          p.model = undefined;
+          p.failure = undefined;
+        }
+      }
+      modelNotice = "Модель · " + connection.model;
+    } catch (error) {
+      modelNotice = error instanceof SelectionCancelled ? "" : message(error);
+    } finally {
+      editingSettings = false;
+      if (!stopped && !reload) {
+        input.setRawMode(true);
+        input.resume();
+        input.on("keypress", keypress);
+        output.write("\x1b[?25l");
+        previous = [];
+        reviewCurrent();
+        draw();
+      }
+    }
+  }
+
   let finish!: () => void;
   const done = new Promise<void>((resolve) => {
     finish = resolve;
@@ -497,19 +566,44 @@ async function interactive(config: Config): Promise<void> {
       finish();
       return;
     }
+    modelNotice = "";
     if (p.editing) {
-      if (key.name === "return") p.editing = false;
-      else if (key.name === "escape") {
+      if (key.name === "return") {
+        p.editing = false;
+        const command = typed.trim();
+        if (command === "model" || command === "settings") {
+          Object.assign(p, beforeSearch);
+          void changeSettings(command);
+          return;
+        }
+        if (!searchable(p)) {
+          Object.assign(p, beforeSearch);
+          modelNotice = "Команды · /model  /settings";
+          draw();
+          return;
+        }
+      } else if (key.name === "escape") {
         p.editing = false;
         p.search = "";
-      } else if (key.name === "backspace") p.search = Array.from(p.search).slice(0, -1).join("");
-      else if (value && !key.ctrl && !key.meta) p.search += clean(value);
+      } else if (key.name === "backspace") {
+        if (searchable(p)) p.search = Array.from(p.search).slice(0, -1).join("");
+        typed = Array.from(typed).slice(0, -1).join("");
+      } else if (value && !key.ctrl && !key.meta) {
+        if (searchable(p)) p.search += clean(value);
+        typed += value;
+      }
       p.index = 0;
       p.top = 0;
     } else if (value === "q") finish();
-    else if (key.name === "escape" || key.name === "backspace") {
+    else if (value === "m") {
+      void changeSettings("model");
+      return;
+    } else if (key.name === "escape" || key.name === "backspace") {
       if (p.search) p.search = "";
-      else if (stack.length > 1) stack.pop()?.controller?.abort();
+      else if (stack.length > 1) {
+        stack.pop()?.controller?.abort();
+        reviewCurrent();
+      }
     } else if ((value && /^[1-3]$/.test(value)) || key.name === "tab") {
       const i = key.name === "tab" ? (tabs.indexOf(tab) + (key.shift ? 2 : 1)) % 3 : Number(value) - 1;
       tab = tabs[i];
@@ -521,8 +615,11 @@ async function interactive(config: Config): Promise<void> {
     else if (key.name === "pagedown") p.index += capacity;
     else if (key.name === "home") p.index = 0;
     else if (key.name === "end") p.index = rows.length - 1;
-    else if (value === "/" && ["root", "branches", "commits"].includes(p.kind)) p.editing = true;
-    else if (value === "f" && p.kind === "branches" && p.person) {
+    else if (value === "/") {
+      beforeSearch = { search: p.search, index: p.index, top: p.top };
+      typed = "";
+      p.editing = true;
+    } else if (value === "f" && p.kind === "branches" && p.person) {
       p.sentOnly = !p.sentOnly;
       p.index = 0;
     } else if (value === "s" && p.kind === "root" && tab !== "Сводка") {
@@ -573,6 +670,8 @@ async function interactive(config: Config): Promise<void> {
     output.write("\x1b[0m\x1b[?25h\x1b[?1049l");
     await Promise.allSettled(runningReviews);
   }
+
+  return reload;
 }
 
 try {
@@ -591,18 +690,30 @@ try {
     if (config.setup || (screen && !saved)) {
       const result = await setup(saved, org);
       saved = result.settings;
-      config.org = saved.org;
+      config.org = result.org;
       config.connection = result.connection;
     } else config.org = org || saved?.org || "";
     if (!config.org) throw new Error("Укажите организацию через --org или запустите приложение для настройки.");
     if (screen || config.branch) config.connection ??= await configuredModel(saved, tty);
     if (!screen) await printReport(config);
     else {
-      await interactive(config);
+      const editSettings: EditSettings = async (command) => {
+        const updated =
+          command === "model"
+            ? { ...(await setupModel(saved?.org ?? config.org, saved, config.connection)), org: config.org }
+            : await setup(saved, config.org, config.connection);
+        saved = updated.settings;
+
+        return updated;
+      };
+      let reload: boolean;
+      do {
+        reload = await interactive(config, editSettings);
+      } while (reload);
       process.exit(0);
     }
   }
 } catch (error) {
   console.error(clean(message(error)));
-  process.exitCode = 1;
+  process.exitCode = error instanceof SelectionCancelled ? 0 : 1;
 }

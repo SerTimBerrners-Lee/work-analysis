@@ -4,10 +4,12 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import type { Key } from "node:readline";
 import { Writable } from "node:stream";
 import { github, query } from "./github.ts";
-import { checkModel, completionUrl } from "./model-api.ts";
+import { checkModel, codexChatUrl, completionUrl, listModels, ModelHttpError } from "./model-api.ts";
 import type { ModelConnection } from "./model-api.ts";
+import { choose, SelectionCancelled } from "./picker.ts";
 
 export function dataDirectory(): string {
   return (
@@ -93,6 +95,10 @@ async function ask(label: string, fallback = "", secret = false): Promise<string
     historySize: 0,
   });
   const controller = new AbortController();
+  const cancel = (_value: string | undefined, key: Key): void => {
+    if (key.name === "escape") controller.abort();
+  };
+  process.stdin.on("keypress", cancel);
   rl.once("SIGINT", () => controller.abort());
   rl.once("close", () => controller.abort());
   try {
@@ -100,7 +106,11 @@ async function ask(label: string, fallback = "", secret = false): Promise<string
     if (secret) process.stdout.write(prompt);
 
     return (await rl.question(secret ? "" : prompt, { signal: controller.signal })).trim() || fallback;
+  } catch (error) {
+    if (controller.signal.aborted) throw new SelectionCancelled();
+    throw error;
   } finally {
+    process.stdin.off("keypress", cancel);
     rl.close();
     if (secret) process.stdout.write("\n");
   }
@@ -147,11 +157,7 @@ export async function configuredModel(previous: Settings | undefined, interactiv
   return { url, model, key };
 }
 
-export async function setup(
-  previous?: Settings,
-  orgHint?: string,
-): Promise<{ settings: Settings; connection: ModelConnection }> {
-  console.log("Подключения GitHub Team TUI");
+async function chooseOrganization(preferred: string): Promise<string> {
   let user: string;
   try {
     user = (await github(["user", "--jq", ".login"])).trim();
@@ -176,14 +182,10 @@ export async function setup(
     if (!(error instanceof Error) || !/403/.test(error.message)) throw error;
     console.log("GitHub ограничил список организаций. Введите название вручную.");
   }
-  for (const [i, name] of organizations.entries()) console.log(String(i + 1) + ". " + name);
+  const available = [...new Set([preferred, ...organizations].filter(Boolean))];
   let org: string;
   for (;;) {
-    const choice = await ask(
-      "Название или номер организации",
-      orgHint || previous?.org || (organizations.length === 1 ? organizations[0] : ""),
-    );
-    org = /^\d+$/.test(choice) && organizations[Number(choice) - 1] ? organizations[Number(choice) - 1] : choice;
+    org = (await choose("Организация GitHub", available, preferred, true)) || (await ask("Название организации"));
     if (!/^[a-z\d][\w-]*$/i.test(org)) {
       console.log("Укажите название организации GitHub.");
       continue;
@@ -206,45 +208,162 @@ export async function setup(
       console.log("Организация недоступна для этой учётной записи.");
     }
   }
-  console.log("При открытии ветки или коммита фрагменты изменений получит выбранная модель.");
-  let address = process.env.TEAM_REVIEW_API_URL || previous?.url || "";
-  let model = process.env.TEAM_REVIEW_MODEL || previous?.model || "";
+  console.log("GitHub · " + org);
+
+  return org;
+}
+
+async function pickModel(connection: ModelConnection): Promise<string> {
+  let models: string[] = [];
+  console.log("Проверяю каталог моделей…");
+  try {
+    models = await listModels(connection);
+  } catch (error) {
+    if (error instanceof ModelHttpError && [401, 403].includes(error.status)) throw error;
+    console.log("Каталог моделей недоступен. Можно ввести имя вручную.");
+  }
+  if (models.length) {
+    const name = await choose("Модель для анализа", models, connection.model, true);
+    if (name) return name;
+  }
+
+  return ask("Имя модели", connection.model);
+}
+
+const fields = {
+  key: "Изменить ключ",
+  model: "Выбрать модель",
+  address: "Изменить адрес",
+  check: "Повторить проверку",
+} as const;
+
+export async function setupModel(
+  org: string,
+  previous?: Settings,
+  active?: ModelConnection,
+  start: "address" | "key" | "model" = active ? "model" : "address",
+): Promise<{ settings: Settings; connection: ModelConnection }> {
+  let url = active?.url || process.env.TEAM_REVIEW_API_URL || previous?.url || "";
+  let model = active?.model || process.env.TEAM_REVIEW_MODEL || previous?.model || "";
+  let key = active?.key;
+  let step: keyof typeof fields = start;
+  let resumeAfterKey: "model" | "check" = start === "key" && model ? "check" : "model";
+  let manualModel = false;
+
   for (;;) {
-    const input = await ask("Полный адрес для запросов к модели", address);
-    let url: string;
-    try {
-      url = completionUrl(input);
-    } catch (error) {
-      console.log((error as Error).message);
-      continue;
+    if (step === "address") {
+      const input = await ask("Полный адрес для запросов к модели", url);
+      let selected: string;
+      try {
+        selected = completionUrl(input);
+      } catch (error) {
+        console.log((error as Error).message);
+        continue;
+      }
+      const suggestion = codexChatUrl(selected);
+      if (suggestion) {
+        selected = await choose("Куда отправлять запросы · найден базовый адрес Codex CLI", [suggestion, selected]);
+      }
+      if (!key || selected !== url) {
+        key = environmentKey(previous, selected) || (await savedKey(previous, selected).catch(() => undefined));
+      }
+      url = selected;
+      console.log("Адрес · " + url);
+      resumeAfterKey = "model";
+      step = "key";
     }
-    address = url;
-    model = await ask("Имя модели", model);
-    if (!model) {
-      console.log("Введите имя модели из вашего сервиса.");
-      continue;
+    if (step === "key") {
+      const entered = await ask(
+        "Ключ API" + (key ? " (Enter сохранить, минус убрать)" : " (Enter для сервиса без ключа)"),
+        "",
+        true,
+      );
+      key = entered === "-" ? undefined : entered || key;
+      step = resumeAfterKey;
     }
-    const envKey = environmentKey(previous, url);
-    const previousKey = await savedKey(previous, url).catch(() => undefined);
-    const entered = await ask(
-      "Ключ API" +
-        (previousKey || envKey ? " (Enter сохранит текущий, минус уберёт ключ)" : " (Enter для сервиса без ключа)"),
-      "",
-      true,
-    );
-    const key = entered === "-" ? undefined : entered || envKey || previousKey;
-    const connection = { url, model, key };
     try {
+      if (step === "model") {
+        model = manualModel ? await ask("Имя модели", model) : await pickModel({ url, key, model });
+        manualModel = false;
+        if (!model) {
+          console.log("Введите имя модели.");
+          continue;
+        }
+        console.log("Модель · " + model);
+        step = "check";
+      }
+      const connection = { url, key, model };
+      console.log("Проверяю подключение…");
       await checkModel(connection);
     } catch (error) {
-      console.log("Проверка модели не прошла. " + (error as Error).message);
+      if (error instanceof SelectionCancelled) throw error;
+      console.log((error as Error).message);
+      const status = error instanceof ModelHttpError ? error.status : 0;
+      const preferred =
+        status === 401 || status === 403 ? "key" : status === 405 ? "address" : status === 404 ? "model" : "check";
+      const names = Object.values(fields);
+      const manual = "Ввести имя модели вручную";
+      const next = await choose("Что изменить", [
+        fields[preferred],
+        ...names.filter((name) => name !== fields[preferred]),
+        manual,
+      ]);
+      resumeAfterKey = step === "check" && model ? "check" : "model";
+      manualModel = next === manual;
+      step = (Object.keys(fields) as (keyof typeof fields)[]).find((field) => fields[field] === next) ?? "model";
+      if (step === "check" && (!model || resumeAfterKey === "model")) step = "model";
       continue;
     }
     const settings: Settings = { org, url, model, needsKey: Boolean(key) };
-    if (key && process.platform === "win32" && (Boolean(entered) || key !== envKey))
+    if (key && process.platform === "win32" && (key !== environmentKey(previous, url) || previous?.protectedKey))
       settings.protectedKey = await windowsKey(key, true);
     await saveSettings(settings);
     console.log("Подключено · " + org + " · " + model);
-    return { settings, connection };
+
+    return { settings, connection: { url, key, model } };
   }
+}
+
+export async function setup(
+  previous?: Settings,
+  orgHint?: string,
+  active?: ModelConnection,
+): Promise<{ settings: Settings; connection: ModelConnection; org: string }> {
+  console.log("Подключения GitHub Team TUI");
+  if (previous) {
+    const current = active ?? {
+      url: process.env.TEAM_REVIEW_API_URL || previous.url,
+      model: process.env.TEAM_REVIEW_MODEL || previous.model,
+    };
+    const organization = "Организация GitHub · " + (orgHint || previous.org);
+    const address = "Адрес · " + current.url;
+    const model = "Модель · " + current.model;
+    const key = "Ключ API";
+    const field = await choose("Настройки", [model, address, key, organization]);
+    if (field === organization) {
+      const org = await chooseOrganization(orgHint || previous.org);
+      const connection = active ?? (await configuredModel(previous, true));
+      const settings = { ...previous, org };
+      await saveSettings(settings);
+
+      return { settings, connection, org };
+    }
+    const start = field === address ? "address" : field === key ? "key" : "model";
+    // Editing a key or address must work even when the previous credential is unavailable.
+    const connection =
+      active ??
+      (start === "model"
+        ? await configuredModel(previous, true)
+        : {
+            ...current,
+            key:
+              environmentKey(previous, current.url) || (await savedKey(previous, current.url).catch(() => undefined)),
+          });
+
+    return { ...(await setupModel(previous.org, previous, connection, start)), org: orgHint || previous.org };
+  }
+  const org = await chooseOrganization(orgHint || "");
+  console.log("Фрагменты изменений получит выбранная модель.");
+
+  return { ...(await setupModel(org)), org };
 }

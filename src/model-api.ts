@@ -21,6 +21,47 @@ export function completionUrl(address: string): string {
   return address.trim();
 }
 
+export function codexChatUrl(address: string): string | undefined {
+  const url = new URL(address);
+  const suffix = /\/backend-api\/codex\/?$/;
+  if (suffix.test(url.pathname)) return url.origin + url.pathname.replace(suffix, "/v1/chat/completions");
+}
+
+export class ModelHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function listModels(connection: Pick<ModelConnection, "url" | "key">): Promise<string[]> {
+  const url = new URL(connection.url);
+  const suffix = /\/chat\/completions\/?$/;
+  if (!suffix.test(url.pathname)) return [];
+  url.pathname = url.pathname.replace(suffix, "/models");
+  const response = await fetch(url, {
+    headers: connection.key ? { Authorization: "Bearer " + connection.key } : {},
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) {
+    const hint = response.status === 401 ? " Проверьте ключ API сервиса." : "";
+    throw new ModelHttpError(response.status, "Каталог моделей вернул HTTP " + response.status + "." + hint);
+  }
+  const data = (await response.json()) as { data?: { id?: unknown }[] };
+  if (!Array.isArray(data?.data)) return [];
+
+  return [
+    ...new Set(
+      data.data
+        .map((row) => row?.id)
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0 && !/\p{Cc}/u.test(id)),
+    ),
+  ].sort();
+}
+
 export type ModelMessage = { role: "system" | "user"; content: string };
 
 export async function complete(
@@ -55,19 +96,20 @@ export async function complete(
   if ([400, 422].includes(response.status) && /response_format|json_object|json mode/i.test(await response.text()))
     response = await send(false);
   if (response.status === 405) {
-    const url = new URL(connection.url);
-    const codexBase = /\/backend-api\/codex\/?$/;
-    if (codexBase.test(url.pathname)) {
-      const chatUrl = url.origin + url.pathname.replace(codexBase, "/v1/chat/completions");
-      throw new Error("HTTP 405. Указан базовый адрес Codex CLI. Для codex-lb введите " + chatUrl);
-    }
+    const chatUrl = codexChatUrl(connection.url);
+    if (chatUrl)
+      throw new ModelHttpError(405, "HTTP 405. Указан базовый адрес Codex CLI. Для codex-lb введите " + chatUrl);
 
-    throw new Error("HTTP 405. Этот адрес не принимает POST. Укажите полный адрес для запросов Chat Completions.");
+    throw new ModelHttpError(
+      405,
+      "HTTP 405. Этот адрес не принимает POST. Укажите полный адрес для запросов Chat Completions.",
+    );
   }
   if (response.status === 401 && !connection.key)
-    throw new Error("HTTP 401. Сервис требует ключ API. Введите его в мастере подключения.");
+    throw new ModelHttpError(401, "HTTP 401. Сервис требует ключ API. Введите его в мастере подключения.");
   if (!response.ok)
-    throw new Error(
+    throw new ModelHttpError(
+      response.status,
       "Сервис модели вернул HTTP " +
         response.status +
         ([401, 403].includes(response.status)

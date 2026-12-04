@@ -17,10 +17,8 @@ export function completionUrl(address: string): string {
   ) {
     throw new Error("Укажите адрес HTTPS или локальный HTTP без ключа и параметров в адресе.");
   }
-  let path = url.pathname.replace(/\/+$/, "");
-  if (!path) path = "/v1";
-  url.pathname = path.endsWith("/chat/completions") ? path : path + "/chat/completions";
-  return url.href;
+
+  return address.trim();
 }
 
 export type ModelMessage = { role: "system" | "user"; content: string };

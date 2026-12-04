@@ -146,11 +146,12 @@ test("Настроенная модель получает код, один ра
   let calls = 0;
   let received = "";
   let invalid = false;
+  const paths = new Set<string | undefined>();
   const server = createServer(async (req, res): Promise<void> => {
     let raw = "";
     for await (const chunk of req) raw += chunk.toString();
     const body = JSON.parse(raw);
-    assert.equal(req.url, "/v1/chat/completions");
+    paths.add(req.url);
     assert.equal(req.headers.authorization, "Bearer demo-key");
     const isProbe = body.messages.length === 1;
     if (!isProbe) {
@@ -176,7 +177,7 @@ test("Настроенная модель получает код, один ра
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const connection = {
-    url: completionUrl("http://127.0.0.1:" + (server.address() as AddressInfo).port),
+    url: completionUrl("http://127.0.0.1:" + (server.address() as AddressInfo).port + "/gateway/review/"),
     model: "fixture",
     key: "demo-key",
   };
@@ -205,6 +206,7 @@ test("Настроенная модель получает код, один ра
   invalid = false;
   await reviewChange(assessment, changedModel);
   assert.equal(calls, 6);
+  assert.deepEqual([...paths], ["/gateway/review/"]);
   const path = join(home, "reviews.sqlite3");
   assert.ok((await stat(path)).size < 100_000);
   assert.ok(!(await readFile(path)).includes(Buffer.from("demo-key")));
@@ -224,10 +226,11 @@ test("Память ограничивает число карточек и ра�
   assert.ok((await stat(path)).size <= 4 * 1024 * 1024);
 });
 
-test("Адрес модели допускает базовый URL и полный путь с префиксом", () => {
-  assert.equal(completionUrl("https://example.test/"), "https://example.test/v1/chat/completions");
-  assert.equal(completionUrl("https://example.test/api/v1/"), "https://example.test/api/v1/chat/completions");
-  assert.equal(completionUrl("https://example.test/v1/chat/completions"), "https://example.test/v1/chat/completions");
+test("Адрес модели сохраняет введённый путь и завершающий слеш", () => {
+  for (const path of ["", "/", "/v1", "/api/v1/", "/ai/review", "/v1/chat/completions"]) {
+    const address = "https://example.test" + path;
+    assert.equal(completionUrl(address), address);
+  }
   assert.throws(() => completionUrl("http://remote.test"));
 });
 

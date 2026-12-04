@@ -210,7 +210,7 @@ export async function setup(
   let address = process.env.TEAM_REVIEW_API_URL || previous?.url || "";
   let model = process.env.TEAM_REVIEW_MODEL || previous?.model || "";
   for (;;) {
-    const input = await ask("Адрес совместимого с OpenAI API", address);
+    const input = await ask("Полный адрес для запросов к модели", address);
     let url: string;
     try {
       url = completionUrl(input);
